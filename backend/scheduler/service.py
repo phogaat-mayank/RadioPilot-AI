@@ -127,7 +127,7 @@ async def _run_news(schedule_id: int, metadata: dict[str, Any]) -> None:
             logger.exception("Scheduled news execution failed", extra={"schedule_id": schedule_id})
 
 
-async def _resume_after_news(duration_seconds: int) -> None:
+async def _resume_after_news(duration_seconds: int, schedule_id: int | None = None) -> None:
     """Safety-net timer to resume queue playback if browser TTS completion event does not arrive."""
     global _RESUME_TASK
     try:
@@ -138,17 +138,18 @@ async def _resume_after_news(duration_seconds: int) -> None:
     from database.session import SessionLocal
     from services.radio import RadioService
     async with SessionLocal() as session:
-        await RadioService(session).complete_news_broadcast(actor="scheduler_news")
+        await RadioService(session).complete_news_broadcast(schedule_id=schedule_id, actor="scheduler_news")
 
 
 _RESUME_TASK: asyncio.Task[None] | None = None
+_UNDUCK_TASK: asyncio.Task[None] | None = None
 
 
-def schedule_news_resume(duration_seconds: int) -> None:
+def schedule_news_resume(duration_seconds: int, schedule_id: int | None = None) -> None:
     """Start a bounded safety-net timer that resumes playback after news."""
     global _RESUME_TASK
     cancel_news_resume()
-    _RESUME_TASK = asyncio.create_task(_resume_after_news(duration_seconds))
+    _RESUME_TASK = asyncio.create_task(_resume_after_news(duration_seconds, schedule_id=schedule_id))
 
 
 def cancel_news_resume() -> None:
@@ -157,6 +158,35 @@ def cancel_news_resume() -> None:
     if _RESUME_TASK and not _RESUME_TASK.done():
         _RESUME_TASK.cancel()
     _RESUME_TASK = None
+
+
+async def _unduck_after_announcement(duration_seconds: float) -> None:
+    """Safety-net timer restoring normal music volume if browser announcement completion is missed."""
+    global _UNDUCK_TASK
+    try:
+        await asyncio.sleep(max(1.0, float(duration_seconds)))
+    except asyncio.CancelledError:
+        return
+    _UNDUCK_TASK = None
+    from database.session import SessionLocal
+    from services.radio import RadioService
+    async with SessionLocal() as session:
+        await RadioService(session).complete_announcement(actor="scheduler_duck_fallback")
+
+
+def schedule_announcement_unduck(duration_seconds: float) -> None:
+    """Start a bounded timer to restore music volume after a ducked NOVA announcement."""
+    global _UNDUCK_TASK
+    cancel_announcement_unduck()
+    _UNDUCK_TASK = asyncio.create_task(_unduck_after_announcement(duration_seconds))
+
+
+def cancel_announcement_unduck() -> None:
+    """Cancel the safety-net announcement unduck timer when voice delivery completes."""
+    global _UNDUCK_TASK
+    if _UNDUCK_TASK and not _UNDUCK_TASK.done():
+        _UNDUCK_TASK.cancel()
+    _UNDUCK_TASK = None
 
 
 station_scheduler = StationScheduler()

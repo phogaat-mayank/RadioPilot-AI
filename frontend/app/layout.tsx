@@ -1,4 +1,7 @@
 import type { Metadata } from "next";
+import PersistentAudioProvider from "../components/PersistentAudioProvider";
+import ScrollToTopButton from "../components/ScrollToTopButton";
+import SiteFooter from "../components/SiteFooter";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -44,7 +47,13 @@ export default function Layout({ children }: Readonly<{ children: React.ReactNod
         </div>
 
         {/* Floating Glass Workspace */}
-        <div className="relative z-10">{children}</div>
+        <PersistentAudioProvider>
+          <div className="relative z-10 flex min-h-screen flex-col">
+            <div className="flex-1">{children}</div>
+            <SiteFooter />
+          </div>
+          <ScrollToTopButton />
+        </PersistentAudioProvider>
       </body>
     </html>
   );

@@ -37,3 +37,8 @@ def require_roles(*roles: UserRole):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient role")
         return user
     return checker
+
+
+STUDIO_ROLES = (UserRole.ADMIN, UserRole.RJ, UserRole.PRODUCER)
+StudioDep = Annotated[User, Depends(require_roles(*STUDIO_ROLES))]
+AdminDep = Annotated[User, Depends(require_roles(UserRole.ADMIN))]

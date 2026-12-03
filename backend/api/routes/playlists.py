@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy.exc import IntegrityError
-from api.deps import SessionDep, UserDep
+from api.deps import SessionDep, StudioDep
 from models.entities import Playlist
 from repositories.radio import RadioRepository
 from schemas.radio import PlaylistCreate, PlaylistDetail, PlaylistOut, ReorderPlaylist, SongOut
@@ -12,13 +12,13 @@ router = APIRouter(prefix="/playlists", tags=["playlists"])
 
 
 @router.get("", response_model=list[PlaylistOut])
-async def list_playlists(session: SessionDep, _: UserDep) -> list[Playlist]:
+async def list_playlists(session: SessionDep, _: StudioDep) -> list[Playlist]:
     """Return all station playlists."""
     return list(await RadioRepository(session).list_playlists())
 
 
 @router.post("", response_model=PlaylistOut, status_code=status.HTTP_201_CREATED)
-async def create_playlist(payload: PlaylistCreate, session: SessionDep, user: UserDep) -> Playlist:
+async def create_playlist(payload: PlaylistCreate, session: SessionDep, user: StudioDep) -> Playlist:
     """Create a playlist."""
     try:
         playlist = await RadioService(session).create_playlist(payload)
@@ -29,7 +29,7 @@ async def create_playlist(payload: PlaylistCreate, session: SessionDep, user: Us
 
 
 @router.delete("/{playlist_id}", status_code=204)
-async def delete_playlist(playlist_id: int, session: SessionDep, user: UserDep) -> None:
+async def delete_playlist(playlist_id: int, session: SessionDep, user: StudioDep) -> None:
     """Delete a playlist and disable schedules that depended on it."""
     repository = RadioRepository(session)
     playlist = await repository.get_playlist(playlist_id)
@@ -41,7 +41,7 @@ async def delete_playlist(playlist_id: int, session: SessionDep, user: UserDep) 
 
 
 @router.get("/{playlist_id}", response_model=PlaylistDetail)
-async def get_playlist(playlist_id: int, session: SessionDep, _: UserDep) -> PlaylistDetail:
+async def get_playlist(playlist_id: int, session: SessionDep, _: StudioDep) -> PlaylistDetail:
     """Return a playlist and its current ordered songs for dashboard management."""
     playlist = await RadioRepository(session).get_playlist(playlist_id)
     if not playlist:
@@ -50,7 +50,7 @@ async def get_playlist(playlist_id: int, session: SessionDep, _: UserDep) -> Pla
 
 
 @router.post("/{playlist_id}/songs/{song_id}", status_code=204)
-async def add_song(playlist_id: int, song_id: int, session: SessionDep, _: UserDep) -> None:
+async def add_song(playlist_id: int, song_id: int, session: SessionDep, _: StudioDep) -> None:
     """Append a library asset to a playlist."""
     repository = RadioRepository(session)
     playlist, song = await repository.get_playlist(playlist_id), await repository.get_song(song_id)
@@ -60,7 +60,7 @@ async def add_song(playlist_id: int, song_id: int, session: SessionDep, _: UserD
 
 
 @router.post("/{playlist_id}/play", status_code=200)
-async def play_playlist(playlist_id: int, session: SessionDep, user: UserDep) -> dict:
+async def play_playlist(playlist_id: int, session: SessionDep, user: StudioDep) -> dict:
     """Queue an entire playlist and begin it through the playback controller."""
     try:
         state = await RadioService(session).run_playlist(playlist_id, user.email)
@@ -70,7 +70,7 @@ async def play_playlist(playlist_id: int, session: SessionDep, user: UserDep) ->
 
 
 @router.put("/{playlist_id}/order", status_code=204)
-async def reorder(playlist_id: int, payload: ReorderPlaylist, session: SessionDep, _: UserDep) -> None:
+async def reorder(playlist_id: int, payload: ReorderPlaylist, session: SessionDep, _: StudioDep) -> None:
     """Persist drag-and-drop playlist ordering."""
     repository = RadioRepository(session)
     playlist = await repository.get_playlist(playlist_id)

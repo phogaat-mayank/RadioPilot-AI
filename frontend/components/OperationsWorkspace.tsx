@@ -116,15 +116,18 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
     const valid = chosen.filter(isAudio);
     const skipped = chosen.length - valid.length;
     setUploads(valid);
-    if (skipped > 0 && valid.length > 0) {
+    if (valid.length > 100) {
+      setNotice(`Selected ${valid.length} tracks; please upload up to 100 songs at a time.`);
+    } else if (skipped > 0 && valid.length > 0) {
       setNotice(`Filtered out ${skipped} non-audio/shortcut file(s) (e.g. .lnk). ${valid.length} music track(s) ready.`);
     } else if (skipped > 0 && valid.length === 0) {
-      setNotice("Selected file(s) are shortcuts or non-audio files. Please choose actual audio files (MP3, WAV, OGG, M4A).");
+      setNotice("Selected file(s) are shortcuts or non-audio files. Please choose actual audio files (MP3, WAV, OGG, M4A, AAC, or FLAC).");
     }
   };
   const submitUpload = async (event: FormEvent) => {
     event.preventDefault();
     if (!uploads.length) return setNotice("Choose one or more audio files first.");
+    if (uploads.length > 100) return setNotice("Upload up to 100 audio files at a time.");
     const form = new FormData(); uploads.forEach(file => form.append("files", file));
     try {
       const result = await api("/library/songs/batch", token, { method: "POST", body: form });
@@ -253,13 +256,13 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
     .sort((a, b) => new Date(a.run_at).getTime() - new Date(b.run_at).getTime());
   const pastCount = schedules.filter((s) => !s.enabled || new Date(s.run_at).getTime() < nowMs - 5 * 60 * 1000).length;
 
-  return <section className="panel p-6 relative z-20">
-    <div className="glass-capsule-bar inline-flex items-center gap-1 p-1">{tabs.map(item => <button key={item.id} onClick={() => setTab(item.id)} className={`glass-capsule-btn ${tab === item.id ? "glass-capsule-btn-active" : ""}`}>{item.label}</button>)}</div>
+  return <section className="panel min-w-0 w-full p-6 relative z-20">
+    <div className="glass-capsule-bar inline-flex max-w-full flex-wrap items-center gap-1 p-1">{tabs.map(item => <button key={item.id} onClick={() => setTab(item.id)} className={`glass-capsule-btn ${tab === item.id ? "glass-capsule-btn-active" : ""}`}>{item.label}</button>)}</div>
     {notice && (
-      <div className="liquid-popup mt-3 flex items-center justify-between gap-3 rounded-full px-5 py-2.5 text-xs text-white shadow-lg">
-        <div className="flex items-center gap-2.5 min-w-0 z-10">
-          <span className="h-2 w-2 rounded-full bg-[#FF9C5F] shrink-0 shadow-sm shadow-[#FF9C5F]" />
-          <span className="truncate font-medium">{notice}</span>
+      <div className="liquid-popup mt-3 flex w-full min-w-0 items-start justify-between gap-3 rounded-2xl px-4 py-2.5 text-xs text-white shadow-lg">
+        <div className="flex min-w-0 flex-1 items-start gap-2.5 z-10">
+          <span className="mt-1 h-2 w-2 rounded-full bg-[#FF9C5F] shrink-0 shadow-sm shadow-[#FF9C5F]" />
+          <span className="min-w-0 flex-1 max-h-24 overflow-y-auto break-words font-medium leading-relaxed">{notice}</span>
         </div>
         <button
           type="button"
@@ -292,7 +295,7 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
           <label className="block cursor-pointer rounded-2xl border-2 border-dashed border-[#00CEC8]/40 bg-[#00CEC8]/5 backdrop-blur-md p-6 text-center transition hover:border-[#00CEC8]/70 hover:bg-[#00CEC8]/10">
             <Upload className="mx-auto mb-2 text-[#00CEC8]" size={28} />
             <span className="block font-semibold text-slate-100">Choose multiple music files</span>
-            <span className="muted mt-1 block text-xs">MP3, WAV, OGG, M4A or FLAC · Select up to 50 songs</span>
+            <span className="muted mt-1 block text-xs">MP3, WAV, OGG, M4A, AAC or FLAC · Select up to 100 songs</span>
             <input
               type="file"
               multiple

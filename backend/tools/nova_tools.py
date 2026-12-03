@@ -45,6 +45,16 @@ HINDI_TO_LATIN = {
     "कहानी": "kahani",
     "महक": "mahak",
     "मित्तर": "mittar",
+    "सिद्धू": "sidhu",
+    "सिद्धु": "sidhu",
+    "सिधू": "sidhu",
+    "सिडहू": "sidhu",
+    "मूसवाला": "moosewala",
+    "मूसेवाला": "moosewala",
+    "मूसे वाला": "moose wala",
+    "मूस": "moose",
+    "मूसे": "moose",
+    "वाला": "wala",
     "गाना": "song",
     "गीत": "song",
 }
@@ -73,15 +83,34 @@ def transliterate_hindi(text: str) -> str:
     return "".join(res)
 
 
+def _collapse_alnum(text: str) -> str:
+    """Normalize text by lowercasing and removing spaces/punctuation for compound name matches."""
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _phonetic_key(text: str) -> str:
+    """Fold common Romanized Hindi/Punjabi spelling variations for resilient matching."""
+    t = _collapse_alnum(transliterate_hindi(text))
+    t = re.sub(r"([a-z])iy([aeiou])", r"\1y\2", t)
+    t = t.replace("ph", "f").replace("w", "v").replace("oo", "u").replace("ee", "i").replace("aa", "a")
+    return re.sub(r"([a-z])\1+", r"\1", t)
+
+
 def clean_search_term(term: str) -> str:
     """Strip common conversational stopwords."""
     t = transliterate_hindi(term.lower())
-    t = re.sub(r"\b(play|song|music|track|gaana|baja|chala|bajaao|chalaao|baja do|chala do|kripya|please|the|a|an|suno|sunao|सुनो|सुनाओ|गाना|गीत|बजाओ|चलाओ)\b", " ", t)
+    t = re.sub(
+        r"\b(play|song|songs|music|track|tracks|artist|artists|singer|singers|except|excluding|exclude|without|"
+        r"other\s+than|gaana|gana|gano|gaano|gaan|baja|chala|bajaao|chalaao|baja do|chala do|kripya|please|"
+        r"the|a|an|all|by|from|of|suno|sunao|सुनो|सुनाओ|गाना|गीत|बजाओ|चलाओ)\b",
+        " ",
+        t,
+    )
     return re.sub(r"[^a-zA-Z0-9\s]", " ", t).strip()
 
 
 def find_matching_songs(query: str, songs: list[Song]) -> list[Song]:
-    """Find all matching songs in the library by id, title, or artist."""
+    """Find all matching songs in the library by id, title, artist, or collapsed/phonetic variants."""
     q_str = str(query).strip()
     if not q_str:
         return []
@@ -92,6 +121,7 @@ def find_matching_songs(query: str, songs: list[Song]) -> list[Song]:
 
     cleaned_q = clean_search_term(q_str)
     tokens = [tok for tok in cleaned_q.split() if len(tok) >= 2]
+    compact_q = _collapse_alnum(cleaned_q or q_str)
 
     substring_matches = [
         s for s in songs
@@ -100,10 +130,34 @@ def find_matching_songs(query: str, songs: list[Song]) -> list[Song]:
     if substring_matches:
         return substring_matches
 
+    if compact_q and len(compact_q) >= 3:
+        compact_matches = [
+            s for s in songs
+            if compact_q in _collapse_alnum(s.title)
+            or compact_q in _collapse_alnum(s.artist)
+            or compact_q in _collapse_alnum(f"{s.title} {s.artist}")
+        ]
+        if compact_matches:
+            return compact_matches
+
+    phonetic_q = _phonetic_key(cleaned_q) if cleaned_q else ""
+    if phonetic_q and len(phonetic_q) >= 5:
+        phonetic_matches = [
+            s for s in songs
+            if phonetic_q in _phonetic_key(s.title)
+            or phonetic_q in _phonetic_key(s.artist)
+            or phonetic_q in _phonetic_key(f"{s.title} {s.artist}")
+        ]
+        if phonetic_matches:
+            return phonetic_matches
+
     if tokens:
         return [
             s for s in songs
-            if all(tok in f"{s.title} {s.artist}".lower() for tok in tokens)
+            if all(
+                tok in f"{s.title} {s.artist}".lower() or tok in _collapse_alnum(f"{s.title} {s.artist}")
+                for tok in tokens
+            )
         ]
 
     return []
@@ -122,7 +176,8 @@ def find_matching_song(query: str, songs: list[Song]) -> Song | None:
         best_score = 0
         for s in songs:
             combined = f"{s.title} {s.artist}".lower()
-            score = sum(1 for tok in tokens if tok in combined)
+            compact_combined = _collapse_alnum(combined)
+            score = sum(1 for tok in tokens if tok in combined or tok in compact_combined)
             if score > best_score:
                 best_score = score
                 best_song = s
@@ -219,13 +274,23 @@ NOVA_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_library",
-            "description": "List or search songs in the station music library.",
+            "description": "List, search, or filter songs in the station music library (supports artist/song exclusions and returns artist counts).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
                         "description": "Optional search term to filter library songs by title or artist"
+                    },
+                    "exclude_artists": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of artist names or queries to exclude (e.g. for 'songs other than artist X, Y')"
+                    },
+                    "exclude_queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of song titles or artists to exclude"
                     }
                 }
             }
@@ -291,7 +356,7 @@ NOVA_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "create_playlist",
-            "description": "Create a new playlist on the radio station and optionally add songs to it.",
+            "description": "Create a new playlist on the radio station and optionally populate it with matching songs, all songs, or all library songs OTHER THAN specified excluded artists/songs.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -306,7 +371,25 @@ NOVA_TOOLS: list[dict[str, Any]] = [
                     "song_queries": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "List of song titles or artists to include in the playlist"
+                        "description": "List of song titles or artists to include (or omit / pass ['all'] when using exclude_artists)"
+                    },
+                    "exclude_artists": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Artists or queries to EXCLUDE. When provided without song_queries, adds all remaining library songs other than these excluded ones."
+                    },
+                    "exclude_queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Alias for exclude_artists to exclude specific songs or artists"
+                    },
+                    "add_all": {
+                        "type": "boolean",
+                        "description": "Set true when adding all matching songs (e.g., all songs by an artist) for each entry in song_queries"
+                    },
+                    "include_all": {
+                        "type": "boolean",
+                        "description": "Set true to include all library songs (optionally minus exclude_artists/exclude_queries)"
                     }
                 },
                 "required": ["name"]
@@ -338,7 +421,7 @@ NOVA_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "add_song_to_playlist",
-            "description": "Add one or multiple library songs (or all songs matching an artist/query when add_all=true) to an existing playlist.",
+            "description": "Add matching songs, all songs by an artist, or all library songs OTHER THAN specified excluded artists/songs to an existing playlist.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -355,9 +438,23 @@ NOVA_TOOLS: list[dict[str, Any]] = [
                         "items": {"type": "string"},
                         "description": "Optional list of multiple song titles, artists, or IDs to add in one batch"
                     },
+                    "exclude_artists": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Artists or queries to EXCLUDE. When provided without song_query/song_queries, adds all remaining library songs other than these excluded ones."
+                    },
+                    "exclude_queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Alias for exclude_artists to exclude specific songs or artists"
+                    },
                     "add_all": {
                         "type": "boolean",
-                        "description": "Set to true when adding ALL songs matching song_query (e.g. all songs by an artist) in one call"
+                        "description": "Set true to add ALL songs matching song_query (or all remaining songs when using exclude_artists)"
+                    },
+                    "include_all": {
+                        "type": "boolean",
+                        "description": "Set true to add all library songs (minus any exclude_artists/exclude_queries)"
                     }
                 },
                 "required": ["playlist_name_or_id"]
@@ -468,7 +565,7 @@ NOVA_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "compose_rj_script",
-            "description": "Compose an energetic radio presenter script, intro, outro, or bridge for a track or topic.",
+            "description": "Compose direct spoken energetic radio presenter copy for a track or topic (no titles, labels, emojis, or dashes).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -484,8 +581,35 @@ NOVA_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "deliver_announcement",
+            "description": "Deliver a short live RJ introduction, weather update, or time announcement over background music while automatically ducking music volume to 20-30% instead of stopping playback.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "announcement_type": {
+                        "type": "string",
+                        "enum": ["rj_intro", "weather", "time", "announcement"],
+                        "description": "Type of short on-air voiceover: rj_intro, weather, time, or announcement"
+                    },
+                    "spoken_text": {
+                        "type": "string",
+                        "description": "Short, natural spoken announcement text for NOVA to say live on air without titles, emojis, or dashes."
+                    },
+                    "duck_percent": {
+                        "type": "integer",
+                        "description": "Background music volume percentage during speech (20 to 30, default 25)",
+                        "default": 25
+                    }
+                },
+                "required": ["announcement_type", "spoken_text"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "broadcast_news",
-            "description": "Fetch verified live news headlines and broadcast a 1-minute on-air news bulletin immediately.",
+            "description": "Fetch verified live news headlines and broadcast a 1-minute on-air news bulletin immediately strictly in simple everyday Hindi (सरल हिंदी).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -493,6 +617,23 @@ NOVA_TOOLS: list[dict[str, Any]] = [
                         "type": "integer",
                         "description": "Duration of news bulletin in seconds (default 60)",
                         "default": 60
+                    }
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_listener_recommendations",
+            "description": "Fetch top recommended tracks ranked by listener Like, Fire, and Upvote engagement for programming and playlists.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of recommended songs to return (default 8)",
+                        "default": 8
                     }
                 }
             }
@@ -556,6 +697,103 @@ def parse_schedule_time(run_at_str: str, tz_name: str = "Asia/Kolkata") -> datet
     return (now_local + timedelta(minutes=10)).astimezone(timezone.utc)
 
 
+def _resolve_playlist_song_queries(
+    queries: list[str],
+    library: list[Song],
+    *,
+    add_all: bool = False,
+) -> list[Song]:
+    """Resolve song or artist queries into deduplicated library tracks."""
+    resolved: list[Song] = []
+    seen_ids: set[int] = set()
+    for raw_q in queries:
+        q_item = str(raw_q).strip()
+        if not q_item:
+            continue
+        matches = find_matching_songs(q_item, library)
+        cleaned = clean_search_term(q_item)
+        q_collapsed = _collapse_alnum(cleaned)
+        low_tokens = set(re.findall(r"[a-z]+", q_item.lower()))
+        explicit_multi = add_all or bool(
+            low_tokens & {"all", "songs", "tracks", "gano", "gaano", "sabhi", "saare", "sare"}
+        )
+        artist_multi = bool(
+            q_collapsed
+            and len(matches) > 1
+            and any(q_collapsed in _collapse_alnum(m.artist) for m in matches)
+            and not any(q_collapsed in _collapse_alnum(m.title) for m in matches)
+        )
+        if explicit_multi or artist_multi:
+            selected = matches
+        else:
+            single = find_matching_song(q_item, library)
+            selected = [single] if single else []
+
+        for song in selected:
+            if song.id not in seen_ids:
+                seen_ids.add(song.id)
+                resolved.append(song)
+    return resolved
+
+
+def _normalize_query_list(*raw_values: Any) -> list[str]:
+    """Normalize string or sequence tool inputs into deduplicated query strings."""
+    items: list[str] = []
+    for raw in raw_values:
+        if not raw:
+            continue
+        seq = [raw] if isinstance(raw, str) else (list(raw) if isinstance(raw, (list, tuple, set)) else [])
+        for elem in seq:
+            text = str(elem).strip()
+            if not text:
+                continue
+            parts = re.split(r"\s*,\s*(?:and\s+)?", text, flags=re.IGNORECASE) if isinstance(raw, str) and "," in text else [text]
+            for part in parts:
+                cleaned = re.sub(r"^(?:and\s+)", "", part.strip(), flags=re.IGNORECASE).strip()
+                if cleaned and cleaned not in items:
+                    items.append(cleaned)
+    return items
+
+
+def _filter_songs_by_exclusions(candidates: list[Song], exclude_queries: list[str]) -> list[Song]:
+    """Remove any candidate tracks matching any artist or song query in exclude_queries."""
+    if not exclude_queries:
+        return candidates
+    excluded_ids: set[int] = set()
+    for ex_q in exclude_queries:
+        for matched in find_matching_songs(ex_q, candidates):
+            excluded_ids.add(matched.id)
+    return [song for song in candidates if song.id not in excluded_ids]
+
+
+def _select_library_songs_for_playlist(
+    queries: list[str],
+    exclude_queries: list[str],
+    library: list[Song],
+    *,
+    add_all: bool = False,
+    include_all: bool = False,
+) -> list[Song]:
+    """Select library tracks from include queries (or full library when excluding) minus exclusions."""
+    has_wildcard = any(
+        q.strip().lower() in {"*", "all", "all songs", "sabhi", "saare", "sare", "library"}
+        for q in queries
+    )
+    if include_all or has_wildcard or (not queries and exclude_queries):
+        selected = list(library)
+    else:
+        selected = _resolve_playlist_song_queries(queries, library, add_all=add_all)
+    return _filter_songs_by_exclusions(selected, exclude_queries)
+
+
+def _format_song_list_preview(titles: list[str], limit: int = 8) -> str:
+    """Format added song titles concisely for chat replies and TTS."""
+    if len(titles) <= limit:
+        return ", ".join(titles)
+    shown = ", ".join(titles[:limit])
+    return f"{shown}, and {len(titles) - limit} more"
+
+
 def _find_matching_playlist(query: str, playlists: list[Any]) -> Any | None:
     """Resolve a playlist cleanly by numeric ID, exact name match, or substring match."""
     q = query.strip()
@@ -590,6 +828,7 @@ async def execute_nova_tool(
         "resume_playback": ("control_playback", {"action": "resume"}),
         "skip_track": ("control_playback", {"action": "skip"}),
         "get_news": "broadcast_news",
+        "announce_on_air": "deliver_announcement",
     }
     if name in alias_map:
         mapped = alias_map[name]
@@ -673,12 +912,31 @@ async def execute_nova_tool(
             }
 
         elif name == "list_library":
-            query = args.get("query")
-            songs = list(await radio_repo.list_songs(str(query) if query else None))
+            query = str(args.get("query") or "").strip()
+            exclude_list = _normalize_query_list(args.get("exclude_artists"), args.get("exclude_queries"))
+            all_songs = list(await radio_repo.list_songs())
+            songs = find_matching_songs(query, all_songs) if query else all_songs
+            if exclude_list:
+                songs = _filter_songs_by_exclusions(songs, exclude_list)
+            artist_counts: dict[str, int] = {}
+            for s in songs:
+                artist_name = (s.artist or "Unknown Artist").strip()
+                artist_counts[artist_name] = artist_counts.get(artist_name, 0) + 1
             return {
                 "status": "success",
                 "count": len(songs),
-                "songs": [{"id": s.id, "title": s.title, "artist": s.artist, "duration": s.duration_seconds} for s in songs[:25]],
+                "total_library_count": len(all_songs),
+                "artist_counts": dict(sorted(artist_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+                "songs": [
+                    {"id": s.id, "title": s.title, "artist": s.artist}
+                    for s in songs[:25]
+                ],
+                "truncated": len(songs) > 25,
+                "message": (
+                    f"Found {len(songs)} matching track(s) out of {len(all_songs)} in the station library."
+                    if songs
+                    else f"No tracks matched in the station library ({len(all_songs)} total songs)."
+                ),
             }
 
         elif name == "enqueue_song":
@@ -725,7 +983,10 @@ async def execute_nova_tool(
         elif name == "create_playlist":
             name_val = str(args.get("name", "Nova Mix")).strip() or "Nova Mix"
             desc = str(args.get("description", "Curated by NOVA")).strip()
-            song_queries = args.get("song_queries", [])
+            queries_list = _normalize_query_list(args.get("song_queries"), args.get("song_query"))
+            exclude_list = _normalize_query_list(args.get("exclude_artists"), args.get("exclude_queries"))
+            add_all = bool(args.get("add_all", False))
+            include_all = bool(args.get("include_all") or args.get("all_songs", False))
 
             # Ensure unique name to avoid Postgres unique constraint violations
             existing_pls = list(await radio_repo.list_playlists())
@@ -739,23 +1000,35 @@ async def execute_nova_tool(
             playlist = await radio_service.create_playlist(PlaylistCreate(name=final_name, description=desc))
 
             added_songs = []
-            if song_queries and isinstance(song_queries, list):
+            if queries_list or exclude_list or include_all:
                 library = list(await radio_repo.list_songs())
-                for sq in song_queries:
-                    matched = find_matching_song(str(sq), library)
-                    if matched:
-                        await radio_repo.add_to_playlist(playlist, matched)
-                        added_songs.append({"id": matched.id, "title": matched.title})
+                selected = _select_library_songs_for_playlist(
+                    queries_list,
+                    exclude_list,
+                    library,
+                    add_all=add_all,
+                    include_all=include_all,
+                )
+                for matched in selected:
+                    await radio_repo.add_to_playlist(playlist, matched)
+                    added_songs.append({"id": matched.id, "title": matched.title, "artist": matched.artist})
 
             await session.commit()
             await radio_service.emit_state()
 
+            preview = _format_song_list_preview([s["title"] for s in added_songs])
+            msg = (
+                f"Playlist '{playlist.name}' created with {len(added_songs)} song(s): {preview}."
+                if added_songs
+                else f"Playlist '{playlist.name}' created with 0 song(s)."
+            )
             return {
                 "status": "created",
                 "playlist_id": playlist.id,
                 "name": playlist.name,
-                "added_songs": added_songs,
-                "message": f"Playlist '{playlist.name}' created with {len(added_songs)} song(s).",
+                "added_count": len(added_songs),
+                "added_songs": added_songs[:25],
+                "message": msg,
             }
 
         elif name == "play_playlist":
@@ -783,8 +1056,10 @@ async def execute_nova_tool(
         elif name == "add_song_to_playlist":
             pl_query = str(args.get("playlist_name_or_id", "")).strip()
             song_query = str(args.get("song_query", "")).strip()
-            song_queries = args.get("song_queries") or []
+            queries_list = _normalize_query_list(args.get("song_queries"), song_query)
+            exclude_list = _normalize_query_list(args.get("exclude_artists"), args.get("exclude_queries"))
             add_all = bool(args.get("add_all", False))
+            include_all = bool(args.get("include_all") or args.get("all_songs", False))
 
             playlists = list(await radio_repo.list_playlists())
             matched_pl = _find_matching_playlist(pl_query, playlists)
@@ -793,28 +1068,17 @@ async def execute_nova_tool(
                 return {"status": "not_found", "message": f"Playlist '{pl_query}' not found."}
 
             library = list(await radio_repo.list_songs())
-            songs_to_add: list[Song] = []
-            seen_ids: set[int] = set()
-
-            queries_list = [str(sq).strip() for sq in song_queries if str(sq).strip()] if isinstance(song_queries, list) else []
-            if song_query and song_query not in queries_list:
-                queries_list.append(song_query)
-
-            for q_item in queries_list:
-                matches = find_matching_songs(q_item, library) if (add_all or not song_queries) else []
-                if add_all:
-                    for m in matches:
-                        if m.id not in seen_ids:
-                            seen_ids.add(m.id)
-                            songs_to_add.append(m)
-                else:
-                    single = find_matching_song(q_item, library)
-                    if single and single.id not in seen_ids:
-                        seen_ids.add(single.id)
-                        songs_to_add.append(single)
+            songs_to_add = _select_library_songs_for_playlist(
+                queries_list,
+                exclude_list,
+                library,
+                add_all=add_all,
+                include_all=include_all,
+            )
 
             if not songs_to_add:
-                return {"status": "not_found", "message": f"No songs matching '{song_query or pl_query}' found in library."}
+                filter_desc = ", ".join(exclude_list) if exclude_list else (song_query or ", ".join(queries_list) or pl_query)
+                return {"status": "not_found", "message": f"No songs matching '{filter_desc}' found in library."}
 
             existing_ids = {item.song_id for item in target_pl.items}
             added_titles: list[str] = []
@@ -829,15 +1093,16 @@ async def execute_nova_tool(
 
             await radio_service.emit_state()
             if added_titles:
-                msg = f"Added {len(added_titles)} song(s) to playlist '{target_pl.name}': {', '.join(added_titles)}."
+                msg = f"Added {len(added_titles)} song(s) to playlist '{target_pl.name}': {_format_song_list_preview(added_titles)}."
             else:
                 msg = f"All matching songs ({len(already_present)}) are already in playlist '{target_pl.name}'."
             return {
                 "status": "added",
                 "playlist": target_pl.name,
                 "song": added_titles[0] if len(added_titles) == 1 else None,
-                "added_songs": added_titles,
-                "already_in_playlist": already_present,
+                "added_count": len(added_titles),
+                "added_songs": added_titles[:25],
+                "already_in_playlist": already_present[:25],
                 "message": msg,
             }
 
@@ -946,24 +1211,68 @@ async def execute_nova_tool(
             script = ScriptTool.compose(topic)
             return {"status": "success", "topic": topic, "script": script}
 
+        elif name in {"deliver_announcement", "announce_on_air"}:
+            kind = str(args.get("announcement_type") or "announcement").strip()
+            if kind not in {"rj_intro", "weather", "time", "announcement"}:
+                kind = "announcement"
+            spoken_text = str(args.get("spoken_text") or "").strip()
+            if not spoken_text:
+                if kind == "time":
+                    now_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%I:%M %p").lstrip("0")
+                    spoken_text = f"RadioPilot AI पर अभी वक्त हुआ है {now_ist}, बने रहिए अच्छे संगीत के साथ।"
+                elif kind == "weather":
+                    spoken_text = "मौसम अपडेट: आज देश के ज़्यादातर हिस्सों में मौसम साफ और सामान्य रहने की उम्मीद है।"
+                else:
+                    spoken_text = ScriptTool.compose("short station intro")
+            duck_percent = max(20, min(30, int(args.get("duck_percent", 25) or 25)))
+            announcement = await radio_service.start_announcement(
+                spoken_text,
+                kind=kind,
+                duck_percent=duck_percent,
+                actor="nova_rj",
+            )
+            return {
+                "status": "ducking_announcement",
+                "duck_percent": duck_percent,
+                "announcement": announcement,
+                "message": spoken_text,
+            }
+
         elif name in {"broadcast_news", "get_news"}:
             from tools.news_tool import NewsTool
             duration = int(args.get("duration_seconds", 60))
             bulletin = await NewsTool.automatic_bulletin(duration)
-
-            # Pause music playback during live news bulletin
-            state = await radio_service.state()
-            if state.status == "playing":
-                await radio_service.command("pause", actor="nova_news")
-                from scheduler.service import _resume_after_news
-                import asyncio
-                asyncio.create_task(_resume_after_news(duration))
+            await radio_service.start_live_news_broadcast(
+                bulletin.get("bullets") or [],
+                duration,
+                actor="nova_news",
+            )
 
             return {
                 "status": "broadcasting",
                 "duration_seconds": duration,
+                "language": "hi",
                 "bulletin": bulletin,
-                "message": f"Broadcasting live 1-minute news bulletin:\n{bulletin.get('script')}",
+                "message": f"लाइव न्यूज़ बुलेटिन अब सरल हिंदी में ऑन एयर चल रहा है:\n{bulletin.get('script')}",
+            }
+
+        elif name == "get_listener_recommendations":
+            limit = max(1, min(25, int(args.get("limit", 8))))
+            state = await radio_service.get_engagement_state(limit=limit)
+            return {
+                "status": "success",
+                "recommendations": [
+                    {
+                        "id": item.song.id,
+                        "title": item.song.title,
+                        "artist": item.song.artist,
+                        "likes": item.likes,
+                        "fires": item.fires,
+                        "upvotes": item.upvotes,
+                        "score": item.score,
+                    }
+                    for item in state.recommendations
+                ],
             }
 
         return {"status": "error", "message": f"Unknown tool '{name}'"}

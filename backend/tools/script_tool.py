@@ -14,10 +14,8 @@ class ScriptTool:
         brief = prompt.strip().rstrip(".") or "a fresh radio segment"
         time_of_day = "morning" if 5 <= datetime.now().hour < 12 else "afternoon" if datetime.now().hour < 17 else "evening"
         return (
-            f"RJ SCRIPT — {time_of_day.title()} Link\n\n"
-            f"OPEN: \"You’re listening to RadioPilot AI. I’m your RJ, and this is {brief}.\"\n\n"
-            f"LINK: \"Whether you’re on the road, at work, or relaxing at home, stay with us for great music and good company.\"\n\n"
-            f"AUDIENCE HOOK: \"Send us your song requests and tell us what’s making your day better.\"\n\n"
-            f"OUTRO: \"Coming up next, more of the songs you love. This is RadioPilot AI.\"\n\n"
-            f"Delivery: {tone}. Keep each line conversational and pause naturally after the audience hook."
+            f"Good {time_of_day}, you are listening to RadioPilot AI. This is your host, bringing you {brief}.\n\n"
+            "Whether you are on the road, at work, or relaxing at home, stay with us for great music and good company. "
+            "Send us your song requests and tell us what is making your day better. "
+            "Coming up next, more of the songs you love right here on RadioPilot AI."
         )

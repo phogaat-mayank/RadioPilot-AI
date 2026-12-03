@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable
 from datetime import datetime, timezone
 import logging
@@ -32,6 +33,7 @@ class AutopilotRuntime:
     def __init__(self) -> None:
         event_bus = EventBus()
         queue_manager = QueueManager()
+        self._execution_lock = asyncio.Lock()
         self._manager = AutopilotManager(
             state_manager=StateManager(persistence_path=settings.media_path / ".autopilot-state.json"),
             decision_engine=DecisionEngine(),
@@ -64,7 +66,7 @@ class AutopilotRuntime:
             await self.stop(manual_override=False)
 
     @staticmethod
-    def _media(song: object) -> MediaRef:
+    def _media(song: object, *, engagement_score: float = 0.0) -> MediaRef:
         """Map a persisted or API song object to policy-safe media metadata."""
         song_id = int(getattr(song, "id"))
         file_path = Path(str(getattr(song, "file_path")))
@@ -74,6 +76,7 @@ class AutopilotRuntime:
             artist=str(getattr(song, "artist", "Unknown Artist")),
             duration_seconds=float(getattr(song, "duration_seconds", 0.0)),
             available=file_path.is_file(),
+            engagement_score=engagement_score,
         )
 
     @staticmethod
@@ -95,11 +98,17 @@ class AutopilotRuntime:
         """Read station state through services and repositories, never an audio engine."""
         async with SessionLocal() as session:
             service = RadioService(session)
+            repo = RadioRepository(session)
             playback = await service.state()
-            schedules = await RadioRepository(session).list_schedules()
+            schedules = await repo.list_schedules()
+            scores = await repo.get_engagement_scores()
             return StationState(
-                current_song=self._media(playback.current_song) if playback.current_song else None,
-                queue=tuple(self._media(song) for song in playback.queue),
+                current_song=(
+                    self._media(playback.current_song, engagement_score=scores.get(playback.current_song.id, 0.0))
+                    if playback.current_song
+                    else None
+                ),
+                queue=tuple(self._media(song, engagement_score=scores.get(song.id, 0.0)) for song in playback.queue),
                 playback_position=playback.current_position_seconds,
                 current_mode=playback.mode,
                 autopilot_enabled=playback.mode.upper() == "AUTOPILOT",
@@ -113,10 +122,43 @@ class AutopilotRuntime:
             return tuple(self._schedule(entry) for entry in schedules)
 
     async def _media_provider(self) -> Iterable[MediaRef]:
-        """Read eligible library media for queue and recovery decisions."""
+        """Read eligible library media weighted by listener engagement for queue and recovery decisions."""
         async with SessionLocal() as session:
-            songs = await RadioRepository(session).list_songs()
-            return tuple(self._media(song) for song in songs)
+            repo = RadioRepository(session)
+            songs = await repo.list_songs()
+            scores = await repo.get_engagement_scores()
+            return tuple(self._media(song, engagement_score=scores.get(song.id, 0.0)) for song in songs)
+
+    async def refill_songs_for_service(self, service: RadioService) -> None:
+        """Populate eligible tracks immediately using an active RadioService session."""
+        async with self._execution_lock:
+            repo = RadioRepository(service.session)
+            playback = await service.state()
+            songs = await repo.list_songs()
+            schedules = await repo.list_schedules()
+            scores = await repo.get_engagement_scores()
+            station_state = StationState(
+                current_song=(
+                    self._media(playback.current_song, engagement_score=scores.get(playback.current_song.id, 0.0))
+                    if playback.current_song
+                    else None
+                ),
+                queue=tuple(self._media(song, engagement_score=scores.get(song.id, 0.0)) for song in playback.queue),
+                playback_position=playback.current_position_seconds,
+                current_mode=playback.mode,
+                autopilot_enabled=playback.mode.upper() == "AUTOPILOT",
+                schedule=tuple(self._schedule(entry) for entry in schedules),
+            )
+            refill = self._manager._queue_manager.refill_action(
+                station_state,
+                tuple(self._media(song, engagement_score=scores.get(song.id, 0.0)) for song in songs),
+            )
+            await service.enqueue_songs_unique(
+                self._song_ids(refill),
+                actor="autopilot",
+                exclude_current=True,
+                max_total=self._manager._queue_manager.maximum_depth,
+            )
 
     async def _playback_probe(self) -> PlaybackObservation:
         """Observe existing playback state through RadioService only."""
@@ -132,7 +174,7 @@ class AutopilotRuntime:
 
     async def _execute_action(self, action: AutopilotAction) -> None:
         """Delegate a structured policy result to established backend service methods."""
-        async with SessionLocal() as session:
+        async with self._execution_lock, SessionLocal() as session:
             service = RadioService(session)
             if action.action_type is ActionType.PLAY_PLAYLIST:
                 playlist_id = action.payload.get("playlist_id")
@@ -146,18 +188,30 @@ class AutopilotRuntime:
                 return
             if action.action_type in {ActionType.LOAD_QUEUE, ActionType.PLAY_ADS, ActionType.PLAY_JINGLE}:
                 song_ids = self._song_ids(action)
+                if action.action_type is ActionType.LOAD_QUEUE and not song_ids:
+                    refill = self._manager._queue_manager.refill_action(
+                        await self._station_state_provider(),
+                        await self._media_provider(),
+                    )
+                    song_ids = self._song_ids(refill)
                 if not song_ids:
                     await service.log("autopilot", "Autopilot action has no executable media IDs", "autopilot", action.to_dict())
                     return
+                max_total = (
+                    self._manager._queue_manager.maximum_depth
+                    if action.action_type is ActionType.LOAD_QUEUE
+                    else None
+                )
+                accepted_ids = tuple(
+                    await service.enqueue_songs_unique(
+                        song_ids,
+                        actor="autopilot",
+                        exclude_current=True,
+                        max_total=max_total,
+                    )
+                )
                 state = await service.state()
-                existing_ids = {song.id for song in state.queue}
-                if state.current_song:
-                    existing_ids.add(state.current_song.id)
-                accepted_ids = tuple(song_id for song_id in song_ids if song_id not in existing_ids)
-                for song_id in accepted_ids:
-                    await service.enqueue_song(song_id, actor="autopilot")
-                state = await service.state()
-                if state.status == "stopped" and not await service.is_news_broadcasting():
+                if state.status == "stopped" and state.queue and not await service.is_news_broadcasting():
                     await service.play(None, actor="autopilot")
                 await service.log("autopilot", "Autopilot queue refill executed", "autopilot", {"requested_song_ids": list(song_ids), "accepted_song_ids": list(accepted_ids), "queue_depth": len(state.queue)})
                 return
@@ -166,16 +220,24 @@ class AutopilotRuntime:
                     return
                 song_ids = self._song_ids(action, "replacement_song_ids")
                 state = await service.state()
-                existing_ids = {song.id for song in state.queue}
-                if state.current_song:
-                    existing_ids.add(state.current_song.id)
-                accepted_ids = tuple(song_id for song_id in song_ids if song_id not in existing_ids)
-                for song_id in accepted_ids:
-                    await service.enqueue_song(song_id, actor="autopilot")
+                if not song_ids and not state.queue:
+                    replacement = self._manager._queue_manager.replacement_action(
+                        await self._station_state_provider(),
+                        await self._media_provider(),
+                    )
+                    song_ids = self._song_ids(replacement, "replacement_song_ids")
+                accepted_ids = tuple(
+                    await service.enqueue_songs_unique(
+                        song_ids,
+                        actor="autopilot",
+                        exclude_current=True,
+                        max_total=self._manager._queue_manager.maximum_depth,
+                    )
+                )
                 state = await service.state()
                 if state.status in {"stopped", "paused"} and (accepted_ids or state.queue):
                     await service.play(None, actor="autopilot")
-                await service.log("autopilot", "Autopilot recovery action executed", "autopilot", action.to_dict())
+                await service.log("autopilot", "Autopilot recovery action executed", "autopilot", {**action.to_dict(), "accepted_song_ids": list(accepted_ids)})
                 return
             if action.action_type is ActionType.SKIP_TRACK:
                 await service.command("skip", actor="autopilot")

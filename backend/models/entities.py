@@ -217,3 +217,35 @@ class AIDecision(Base):
     status: Mapped[str] = mapped_column(String(30), default="proposed", index=True)
     approved_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ListenerRequest(Base):
+    """Listener query or song request sent to the admin studio panel."""
+
+    __tablename__ = "listener_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    user_email: Mapped[str] = mapped_column(String(255), index=True)
+    source: Mapped[str] = mapped_column(String(30), default="direct")
+    query_text: Mapped[str] = mapped_column(Text)
+    requested_song: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    nova_reply: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    admin_reply: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    resolved_song_id: Mapped[Optional[int]] = mapped_column(ForeignKey("songs.id", ondelete="SET NULL"), nullable=True)
+    resolved_song_title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    resolved_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SongEngagement(Base):
+    """Per-user reaction (like/fire) or upcoming queue upvote for a library song."""
+
+    __tablename__ = "song_engagements"
+    __table_args__ = (UniqueConstraint("user_id", "song_id", "kind", name="uq_user_song_engagement"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    song_id: Mapped[int] = mapped_column(ForeignKey("songs.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(20), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

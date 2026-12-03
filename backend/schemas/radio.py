@@ -1,8 +1,19 @@
 """Typed request and response contracts."""
 
 from datetime import datetime
+import re
 from typing import Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+RoleName = Literal["admin", "rj", "producer", "viewer", "guest"]
+
+
+def _normalize_email(value: str) -> str:
+    cleaned = value.strip().lower()
+    if not cleaned or len(cleaned) > 255 or not _EMAIL_RE.match(cleaned):
+        raise ValueError("Enter a valid email address")
+    return cleaned
 
 
 class TokenPair(BaseModel):
@@ -24,12 +35,54 @@ class UserOut(BaseModel):
     email: str
     role: str
     is_active: bool
+    created_at: Optional[datetime] = None
 
 
 class LoginRequest(BaseModel):
     """Credential login payload."""
     email: str
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def _clean_email(cls, value: str) -> str:
+        return value.strip().lower()
+
+
+class RegisterRequest(BaseModel):
+    """Self-service user registration payload."""
+    email: str
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return _normalize_email(value)
+
+
+class ChangePasswordRequest(BaseModel):
+    """Authenticated user password update payload."""
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class AdminUserCreate(BaseModel):
+    """Admin-created user account payload."""
+    email: str
+    password: str = Field(min_length=8, max_length=128)
+    role: RoleName = "rj"
+    is_active: bool = True
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        return _normalize_email(value)
+
+
+class AdminUserUpdate(BaseModel):
+    """Admin update payload for user status and role."""
+    role: Optional[RoleName] = None
+    is_active: Optional[bool] = None
 
 
 class SongCreate(BaseModel):
@@ -46,6 +99,13 @@ class SongOut(SongCreate):
     model_config = ConfigDict(from_attributes=True)
     id: int
     file_path: str
+
+
+class CatalogSongOut(SongCreate):
+    """Read-only library catalog asset exposed to listeners without server file paths."""
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    created_at: Optional[datetime] = None
 
 
 class BatchUploadOut(BaseModel):
@@ -111,9 +171,27 @@ class QueueSong(BaseModel):
     song_id: int
 
 
+class QueueMove(BaseModel):
+    """Live queue reorder request moving an item from one index to another."""
+    from_index: int = Field(ge=0)
+    to_index: int = Field(ge=0)
+    song_id: Optional[int] = None
+
+
 class TrackEnded(BaseModel):
     """Browser playback completion token used to prevent duplicate advances."""
     playback_revision: int = Field(ge=1)
+
+
+EngagementKind = Literal["like", "fire", "upvote"]
+
+
+class SongEngagementStats(BaseModel):
+    """Aggregate listener reaction and upvote counts for one track."""
+    likes: int = 0
+    fires: int = 0
+    upvotes: int = 0
+    score: float = 0.0
 
 
 class PlaybackState(BaseModel):
@@ -121,8 +199,118 @@ class PlaybackState(BaseModel):
     status: str
     mode: str
     volume: int
+    crossfade_seconds: float = 3.0
+    crossfade_active: bool = False
+    ducked: bool = False
+    duck_volume: Optional[int] = None
     current_song: Optional[SongOut] = None
     current_position_seconds: float
     playback_revision: int = 0
+    news_broadcasting: bool = False
     queue: list[SongOut]
+    engagement: dict[int, SongEngagementStats] = Field(default_factory=dict)
     updated_at: datetime
+
+
+class CrossfadeConfig(BaseModel):
+    """Crossfade duration configuration (0 disables, 2.0-3.0 seconds enabled)."""
+    seconds: float = Field(ge=0.0, le=3.0)
+
+
+class DuckingRequest(BaseModel):
+    """Manual or announcement ducking state update."""
+    enabled: bool
+    duck_percent: int = Field(default=25, ge=20, le=30)
+    duration_seconds: Optional[float] = Field(default=None, ge=1.0, le=120.0)
+
+
+class AnnouncementRequest(BaseModel):
+    """On-air short spoken RJ announcement delivered over ducked background music."""
+    text: str = Field(min_length=2, max_length=1200)
+    kind: Literal["rj_intro", "weather", "time", "announcement"] = "announcement"
+    duck_percent: int = Field(default=25, ge=20, le=30)
+    duration_seconds: Optional[int] = Field(default=None, ge=3, le=90)
+
+
+class ReactionToggleRequest(BaseModel):
+    """Toggle payload for a Like, Fire, or Upvote engagement action."""
+    song_id: int
+    kind: EngagementKind
+
+
+class RecommendedSongOut(BaseModel):
+    """Ranked track recommendation enriched with listener engagement totals."""
+    song: SongOut
+    likes: int = 0
+    fires: int = 0
+    upvotes: int = 0
+    score: float = 0.0
+
+
+class EngagementStateOut(BaseModel):
+    """Complete engagement snapshot and ranked track recommendations."""
+    counts: dict[int, SongEngagementStats] = Field(default_factory=dict)
+    user_reactions: dict[int, list[EngagementKind]] = Field(default_factory=dict)
+    recommendations: list[RecommendedSongOut] = Field(default_factory=list)
+
+
+class ReactionToggleOut(BaseModel):
+    """Response after toggling a track reaction or upvote."""
+    song_id: int
+    kind: EngagementKind
+    active: bool
+    stats: SongEngagementStats
+    user_reactions: list[EngagementKind] = Field(default_factory=list)
+    station: PlaybackState
+
+
+class RequestApprovalSettings(BaseModel):
+    """Configurable station policy for automated listener song request queueing."""
+    auto_approve_enabled: bool = False
+    recent_play_cooldown_minutes: int = Field(default=30, ge=0, le=1440)
+    max_queue_depth: int = Field(default=50, ge=1, le=100)
+    queue_position: Literal["next", "end"] = "next"
+
+
+class RequestApprovalSettingsUpdate(BaseModel):
+    """Partial update payload for automated listener request approval policy."""
+    auto_approve_enabled: Optional[bool] = None
+    recent_play_cooldown_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
+    max_queue_depth: Optional[int] = Field(default=None, ge=1, le=100)
+    queue_position: Optional[Literal["next", "end"]] = None
+
+
+class ListenerRequestCreate(BaseModel):
+    """User-submitted query or song request sent to the admin studio."""
+    query_text: str = Field(min_length=1, max_length=1000)
+    requested_song: Optional[str] = Field(default=None, max_length=255)
+
+
+class ListenerRequestResolve(BaseModel):
+    """Admin resolution action on a listener query or song request."""
+    action: Literal["queue_song", "play_song", "solve", "dismiss"] = "solve"
+    song_id: Optional[int] = None
+    admin_reply: Optional[str] = Field(default=None, max_length=1000)
+
+
+class ListenerRequestOut(BaseModel):
+    """Serialized listener query/request with optional admin match suggestions."""
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    user_id: int
+    user_email: str
+    source: str
+    query_text: str
+    requested_song: Optional[str] = None
+    nova_reply: Optional[str] = None
+    status: str
+    admin_reply: Optional[str] = None
+    resolved_song_id: Optional[int] = None
+    resolved_song_title: Optional[str] = None
+    resolved_by: Optional[str] = None
+    created_at: datetime
+    resolved_at: Optional[datetime] = None
+    suggested_songs: list[SongOut] = []
+    missing_from_library: bool = False
+    fallback_artist: Optional[str] = None
+    external_listen_url: Optional[str] = None

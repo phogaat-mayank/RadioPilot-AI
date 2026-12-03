@@ -5,6 +5,7 @@ import {
   Bot,
   Check,
   Copy,
+  ExternalLink,
   LoaderCircle,
   Mic,
   Radio,
@@ -17,10 +18,12 @@ import {
   VolumeX,
   Waves,
 } from "lucide-react";
+import GlassSelect from "./GlassSelect";
+import { usePersistentAudio } from "./PersistentAudioProvider";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
 
-type Props = { token: string };
+type Props = { token: string; sessionId?: string; isListener?: boolean; canChangeVoice?: boolean };
 
 type ChatMessage = {
   id: string | number;
@@ -28,6 +31,9 @@ type ChatMessage = {
   content: string;
   created_at?: string;
   model?: string;
+  external_listen_url?: string | null;
+  missing_from_library?: boolean;
+  resolved_song_title?: string | null;
 };
 
 type AIStatus = {
@@ -48,7 +54,37 @@ type OnAirNews = {
   schedule_id: number;
   broadcast_at: string;
   duration_seconds: number;
+  elapsed_seconds?: number;
+  remaining_seconds?: number;
   bullets: string[];
+};
+
+type OnAirAnnouncement = {
+  announcement_id: string;
+  kind: string;
+  text: string;
+  duck_volume?: number;
+  duration_seconds: number;
+  elapsed_seconds?: number;
+  remaining_seconds?: number;
+};
+
+type TTSStatus = {
+  configured: boolean;
+  provider: "elevenlabs" | "browser";
+  model_id: string;
+  has_default_voice: boolean;
+  active_voice_id?: string;
+};
+
+const SYSTEM_VOICE_ID = "system";
+const SARAH_VOICE_ID = "EXAVITQu4vr4xnSDxMaL";
+const ALLOWED_VOICE_IDS = new Set([SYSTEM_VOICE_ID, SARAH_VOICE_ID]);
+
+type ElevenVoice = {
+  voice_id: string;
+  name: string;
+  category?: string;
 };
 
 type SpeechWindow = Window & {
@@ -68,15 +104,16 @@ type SpeechRecognition = {
   onend: (() => void) | null;
 };
 
-export default function AIConsole({ token }: Props) {
+const INITIAL_WELCOME_MESSAGE: ChatMessage = {
+  id: "initial",
+  role: "assistant",
+  content:
+    "Hello! I am NOVA, your live FM Radio Jockey co-host and universal AI assistant.\n\nI speak in clear English and Simple Hindi (सरल और आसान हिंदी). You can ask me anything, including radio show links, scripts, music playlists, science, coding, or any general question. How can I help you today?",
+};
+
+export default function AIConsole({ token, sessionId = "dashboard", isListener = false, canChangeVoice = false }: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: "initial",
-      role: "assistant",
-      content:
-        "**Hello! I am NOVA**, your live FM Radio Jockey co-host and universal AI assistant! 🎙️✨\n\nI speak in clear **English** and **Simple Hindi (सरल और आसान हिंदी)**. You can ask me anything—radio show links, scripts, music playlists, science, coding, or any general question. How can I help you today?",
-      created_at: new Date().toISOString(),
-    },
+    { ...INITIAL_WELCOME_MESSAGE, created_at: new Date().toISOString() },
   ]);
   const [inputPrompt, setInputPrompt] = useState("");
   const [status, setStatus] = useState<AIStatus | null>(null);
@@ -94,6 +131,8 @@ export default function AIConsole({ token }: Props) {
   const [novaVoiceStatus, setNovaVoiceStatus] = useState("NOVA voice ready (English / Hindi)");
   const [lastHeard, setLastHeard] = useState("");
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [ttsStatus, setTtsStatus] = useState<TTSStatus | null>(null);
+  const [selectedElevenVoiceId, setSelectedElevenVoiceId] = useState(SYSTEM_VOICE_ID);
 
   const chatContainerRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<SpeechRecognition | null>(null);
@@ -102,10 +141,34 @@ export default function AIConsole({ token }: Props) {
   const lastCommandRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
   const heardBulletinsRef = useRef(new Set<string>());
   const pendingBulletinsRef = useRef(new Set<string>());
+  const heardAnnouncementsRef = useRef(new Set<string>());
+  const pendingAnnouncementsRef = useRef(new Set<string>());
+  const speechDuckActiveRef = useRef(false);
+  const speechDuckPercentRef = useRef(25);
+  const { setSpeechDucking } = usePersistentAudio();
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const ttsRequestSeqRef = useRef(0);
+  const ttsAudioCacheRef = useRef<Map<string, Blob>>(new Map());
+  const selectedElevenVoiceRef = useRef(SYSTEM_VOICE_ID);
+  const ttsConfiguredRef = useRef<boolean | null>(null);
+  const ttsConfigReadyRef = useRef<Promise<void> | null>(null);
 
-  // Load and cache browser voices reliably
+  // Load and cache browser voices reliably + sync station voice status
   useEffect(() => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    if (typeof window === "undefined") return;
+
+    const allowVoiceControl = canChangeVoice && !isListener;
+    const rawSaved = allowVoiceControl ? (window.localStorage.getItem("nova_elevenlabs_voice_id") ?? "") : "";
+    const savedVoice = ALLOWED_VOICE_IDS.has(rawSaved) ? rawSaved : SYSTEM_VOICE_ID;
+    if (rawSaved && !ALLOWED_VOICE_IDS.has(rawSaved)) {
+      window.localStorage.removeItem("nova_elevenlabs_voice_id");
+    }
+    selectedElevenVoiceRef.current = savedVoice;
+    setSelectedElevenVoiceId(savedVoice);
+
+    if (!("speechSynthesis" in window)) return;
 
     const updateVoices = () => {
       const vList = window.speechSynthesis.getVoices();
@@ -122,7 +185,64 @@ export default function AIConsole({ token }: Props) {
         window.speechSynthesis.onvoiceschanged = null;
       }
     };
-  }, []);
+  }, [canChangeVoice, isListener]);
+
+  useEffect(() => {
+    let active = true;
+    const loadTtsConfig = async () => {
+      try {
+        const res = await fetch(`${API}/ai/tts/status`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || !active) return;
+        const data: TTSStatus = await res.json();
+        if (!active) return;
+        ttsConfiguredRef.current = data.configured;
+        setTtsStatus(data);
+
+        const activeVoice =
+          data.configured && data.active_voice_id === SARAH_VOICE_ID ? SARAH_VOICE_ID : SYSTEM_VOICE_ID;
+        selectedElevenVoiceRef.current = activeVoice;
+        setSelectedElevenVoiceId(activeVoice);
+        setNovaVoiceStatus(
+          activeVoice === SARAH_VOICE_ID
+            ? "Sarah (ElevenLabs) voice ready (English / Hindi)"
+            : "Default System Female voice ready (English / Hindi)"
+        );
+      } catch {
+        // Fallback to Default System Voice silently if status endpoint is unreachable
+      }
+    };
+    ttsConfigReadyRef.current = loadTtsConfig();
+    const handleRefreshVoice = () => {
+      ttsConfigReadyRef.current = loadTtsConfig();
+    };
+    window.addEventListener("station-refresh", handleRefreshVoice);
+    return () => {
+      active = false;
+      window.removeEventListener("station-refresh", handleRefreshVoice);
+    };
+  }, [token, canChangeVoice, isListener]);
+
+  const handleSelectElevenVoice = (voiceId: string) => {
+    if (!canChangeVoice || isListener) return;
+    const cleanVoice = voiceId === SARAH_VOICE_ID ? SARAH_VOICE_ID : SYSTEM_VOICE_ID;
+    selectedElevenVoiceRef.current = cleanVoice;
+    setSelectedElevenVoiceId(cleanVoice);
+    setNovaVoiceStatus(
+      cleanVoice === SARAH_VOICE_ID
+        ? "Sarah (ElevenLabs) voice ready (English / Hindi)"
+        : "Default System Female voice ready (English / Hindi)"
+    );
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("nova_elevenlabs_voice_id", cleanVoice);
+    }
+    void fetch(`${API}/ai/tts/voice`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ voice_id: cleanVoice }),
+    }).catch(() => undefined);
+  };
 
   // Auto-scroll to bottom of chat
   useEffect(() => {
@@ -134,17 +254,20 @@ export default function AIConsole({ token }: Props) {
     }
   }, [messages, loading]);
 
-  // Load chat history from backend
+  // Load chat history from backend scoped to active account session
   useEffect(() => {
+    let active = true;
     const fetchHistory = async () => {
       try {
-        const res = await fetch(`${API}/ai/chat/history?session_id=dashboard`, {
+        const res = await fetch(`${API}/ai/chat/history?session_id=${encodeURIComponent(sessionId)}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (res.ok) {
+        if (res.ok && active) {
           const data: ChatMessage[] = await res.json();
           if (data && data.length > 0) {
             setMessages(data);
+          } else {
+            setMessages([{ ...INITIAL_WELCOME_MESSAGE, created_at: new Date().toISOString() }]);
           }
         }
       } catch {
@@ -152,7 +275,10 @@ export default function AIConsole({ token }: Props) {
       }
     };
     void fetchHistory();
-  }, [token]);
+    return () => {
+      active = false;
+    };
+  }, [token, sessionId]);
 
   /**
    * Cleans and phonetically normalizes text for natural human-like speech.
@@ -205,8 +331,9 @@ export default function AIConsole({ token }: Props) {
     text = text.replace(/\+/g, " plus ");
     text = text.replace(/\//g, " or ");
 
-    // Replace hyphens between words with a space so engine does not say "hyphen"
-    text = text.replace(/(\w)-(\w)/g, "$1 $2");
+    // Replace em/en dashes and hyphens between words (including Hindi words) so engine does not say "hyphen" or "dash"
+    text = text.replace(/[—–―]+/g, ", ");
+    text = text.replace(/([^\s])-+([^\s])/g, "$1 $2");
 
     // Strip markdown formatting symbols (*, _, #, ~, >, |, =, ^, @, $, \, {, }, <, >)
     text = text.replace(/[\*\_#\~>\|=\^@\$\\\{\}<>]/g, " ");
@@ -227,9 +354,12 @@ export default function AIConsole({ token }: Props) {
    */
   const isMaleVoice = (voiceName: string): boolean => {
     const maleBlacklist = [
-      "male", "man", "boy", "david", "mark", "george", "ravi", "hemant", "guy", "stefan",
+      "male", "man", "boy", "david", "mark", "george", "ravi", "hemant", "madhur", "pratham",
+      "rohan", "aarav", "arjun", "rehaan", "kabir", "vikram", "guy", "stefan", "steffan",
       "pablo", "paul", "james", "richard", "clark", "steve", "michael", "daniel", "alok",
-      "madhav", "prabhat", "anil", "ajay", "tarun", "deepak", "kunal", "rahul", "amit", "suresh"
+      "madhav", "prabhat", "anil", "ajay", "tarun", "deepak", "kunal", "rahul", "amit", "suresh",
+      "roger", "charlie", "liam", "brian", "eric", "chris", "will", "adam", "bill", "andrew",
+      "ryan", "tony", "jason", "davis", "callum", "harry", "christopher"
     ];
     const lower = voiceName.toLowerCase();
     return maleBlacklist.some((kw) => lower.includes(kw));
@@ -300,40 +430,78 @@ export default function AIConsole({ token }: Props) {
     return null;
   };
 
-  const stopSpeaking = () => {
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
+  const cleanupAudioElement = () => {
+    if (audioRef.current) {
+      audioRef.current.onplay = null;
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
+      audioRef.current.pause();
+      audioRef.current = null;
     }
-    setSpeakingId(null);
-    setNovaVoiceStatus("NOVA voice ready");
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
   };
 
-  /**
-   * Speaks the message in an authentic Indian female voice with natural cadence.
-   * Triggered ONLY when the user clicks the "Listen Voice" button.
-   */
-  const speak = (
+  const acquireSpeechDuck = (duckPercent = 25) => {
+    speechDuckPercentRef.current = duckPercent;
+    if (!speechDuckActiveRef.current) {
+      speechDuckActiveRef.current = true;
+      setSpeechDucking(true, duckPercent);
+    }
+  };
+
+  const releaseSpeechDuck = () => {
+    if (speechDuckActiveRef.current) {
+      speechDuckActiveRef.current = false;
+      setSpeechDucking(false);
+    }
+  };
+
+  const stopActiveSpeech = () => {
+    ttsRequestSeqRef.current += 1;
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
+    cleanupAudioElement();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    releaseSpeechDuck();
+  };
+
+  const readyVoiceLabel = () =>
+    ttsConfiguredRef.current && selectedElevenVoiceRef.current === SARAH_VOICE_ID
+      ? "Sarah (ElevenLabs) voice ready (English / Hindi)"
+      : "Default System Female voice ready (English / Hindi)";
+
+  const stopSpeaking = () => {
+    stopActiveSpeech();
+    setSpeakingId(null);
+    setNovaVoiceStatus(readyVoiceLabel());
+  };
+
+  const speakWithBrowser = (
     id: string | number,
-    rawMessage: string,
+    spokenText: string,
+    requestSeq: number,
     onStart?: () => void,
     onFailure?: () => void,
-    onEnd?: () => void
+    onEnd?: () => void,
+    statusLabel?: string
   ) => {
+    if (requestSeq !== ttsRequestSeqRef.current) return;
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setSpeakingId(null);
       setNovaVoiceStatus("Speech synthesis not supported in this browser");
       onFailure?.();
       return;
     }
 
-    const spokenText = cleanForSpeech(rawMessage);
-    if (!spokenText) {
-      onEnd?.();
-      return;
-    }
-
     window.speechSynthesis.cancel();
 
-    // Check if text is predominantly Devanagari Hindi or English
     const devanagariMatches = spokenText.match(/[\u0900-\u097F]/g);
     const isDevanagari = (devanagariMatches ? devanagariMatches.length : 0) > 6;
     const selectedVoice = getFemaleNovaVoice(isDevanagari);
@@ -346,21 +514,42 @@ export default function AIConsole({ token }: Props) {
       utterance.lang = isDevanagari ? "hi-IN" : "en-IN";
     }
 
-    utterance.rate = 0.96; // Clear natural radio cadence
-    utterance.pitch = 1.08; // Warm, natural feminine pitch
+    utterance.rate = 1.06;
+    utterance.pitch = 1.12;
     utterance.volume = 1.0;
 
     utterance.onstart = () => {
+      if (requestSeq !== ttsRequestSeqRef.current) return;
+      acquireSpeechDuck(speechDuckPercentRef.current);
       setSpeakingId(id);
-      setNovaVoiceStatus("NOVA is speaking on air...");
+      setNovaVoiceStatus(statusLabel || "NOVA is speaking on air (Default System Voice)...");
       onStart?.();
     };
     utterance.onend = () => {
+      if (requestSeq !== ttsRequestSeqRef.current) return;
+      releaseSpeechDuck();
       setSpeakingId(null);
-      setNovaVoiceStatus("NOVA voice ready (English / Hindi)");
+      setNovaVoiceStatus(readyVoiceLabel());
       onEnd?.();
     };
-    utterance.onerror = () => {
+    utterance.onerror = (event) => {
+      if (requestSeq !== ttsRequestSeqRef.current) return;
+      releaseSpeechDuck();
+      if (event.error === "not-allowed") {
+        setSpeakingId(null);
+        setNovaVoiceStatus("Click anywhere to hear NOVA live...");
+        const retryOnGesture = () => {
+          window.removeEventListener("pointerdown", retryOnGesture);
+          window.removeEventListener("keydown", retryOnGesture);
+          if (requestSeq !== ttsRequestSeqRef.current) return;
+          window.speechSynthesis.cancel();
+          window.speechSynthesis.speak(utterance);
+          window.speechSynthesis.resume();
+        };
+        window.addEventListener("pointerdown", retryOnGesture, { once: true });
+        window.addEventListener("keydown", retryOnGesture, { once: true });
+        return;
+      }
       setSpeakingId(null);
       setNovaVoiceStatus("Voice playback failed");
       onFailure?.();
@@ -368,6 +557,181 @@ export default function AIConsole({ token }: Props) {
 
     window.speechSynthesis.speak(utterance);
     window.speechSynthesis.resume();
+  };
+
+  /**
+   * Speaks the message using the station voice (Default System Voice or ElevenLabs Sarah).
+   * Optional seekOffsetSeconds resumes live Sarah broadcasts at the active server offset.
+   */
+  const speak = async (
+    id: string | number,
+    rawMessage: string,
+    onStart?: () => void,
+    onFailure?: () => void,
+    onEnd?: () => void,
+    seekOffsetSeconds = 0
+  ) => {
+    const spokenText = cleanForSpeech(rawMessage);
+    if (!spokenText) {
+      onEnd?.();
+      return;
+    }
+
+    stopActiveSpeech();
+    const requestSeq = ttsRequestSeqRef.current;
+
+    const useSarah =
+      selectedElevenVoiceRef.current === SARAH_VOICE_ID && ttsConfiguredRef.current !== false;
+    if (!useSarah) {
+      speakWithBrowser(id, spokenText, requestSeq, onStart, onFailure, onEnd);
+      return;
+    }
+
+    const cacheKey = `${SARAH_VOICE_ID}::${spokenText}`;
+    let audioBlob = ttsAudioCacheRef.current.get(cacheKey);
+
+    try {
+      if (!audioBlob) {
+        setSpeakingId(id);
+        setNovaVoiceStatus("Preparing Sarah voice...");
+        const controller = new AbortController();
+        ttsAbortRef.current = controller;
+
+        const res = await fetch(`${API}/ai/tts`, {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            text: spokenText,
+            voice_id: canChangeVoice && !isListener ? SARAH_VOICE_ID : undefined,
+          }),
+        });
+
+        if (ttsAbortRef.current === controller) {
+          ttsAbortRef.current = null;
+        }
+        if (requestSeq !== ttsRequestSeqRef.current) return;
+
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => null);
+          const detail = errBody && typeof errBody.detail === "string" ? errBody.detail : `ElevenLabs HTTP ${res.status}`;
+          throw new Error(detail);
+        }
+        audioBlob = await res.blob();
+        if (!audioBlob.size) {
+          throw new Error("Empty ElevenLabs audio response");
+        }
+
+        ttsAudioCacheRef.current.set(cacheKey, audioBlob);
+        if (ttsAudioCacheRef.current.size > 24) {
+          const oldestKey = ttsAudioCacheRef.current.keys().next().value;
+          if (oldestKey) ttsAudioCacheRef.current.delete(oldestKey);
+        }
+      }
+
+      if (requestSeq !== ttsRequestSeqRef.current) return;
+
+      cleanupAudioElement();
+      const objectUrl = URL.createObjectURL(audioBlob);
+      const audio = new Audio(objectUrl);
+      audioUrlRef.current = objectUrl;
+      audioRef.current = audio;
+
+      if (seekOffsetSeconds > 1.0) {
+        await new Promise<void>((resolve) => {
+          if (audio.readyState >= 1) {
+            resolve();
+            return;
+          }
+          const done = () => {
+            audio.removeEventListener("loadedmetadata", done);
+            audio.removeEventListener("error", done);
+            resolve();
+          };
+          audio.addEventListener("loadedmetadata", done, { once: true });
+          audio.addEventListener("error", done, { once: true });
+        });
+        if (requestSeq !== ttsRequestSeqRef.current) return;
+        const audioDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+        if (audioDur > 0 && seekOffsetSeconds >= audioDur - 0.75) {
+          cleanupAudioElement();
+          setSpeakingId(null);
+          setNovaVoiceStatus(readyVoiceLabel());
+          onEnd?.();
+          return;
+        }
+        if (audioDur > 0) {
+          audio.currentTime = Math.min(seekOffsetSeconds, Math.max(0, audioDur - 0.75));
+        }
+      }
+
+      audio.onplay = () => {
+        if (requestSeq !== ttsRequestSeqRef.current) return;
+        acquireSpeechDuck(speechDuckPercentRef.current);
+        setSpeakingId(id);
+        setNovaVoiceStatus("NOVA is speaking on air (Sarah)...");
+        onStart?.();
+      };
+      audio.onended = () => {
+        if (requestSeq !== ttsRequestSeqRef.current) return;
+        releaseSpeechDuck();
+        cleanupAudioElement();
+        setSpeakingId(null);
+        setNovaVoiceStatus(readyVoiceLabel());
+        onEnd?.();
+      };
+      audio.onerror = () => {
+        if (requestSeq !== ttsRequestSeqRef.current) return;
+        releaseSpeechDuck();
+        cleanupAudioElement();
+        setSpeakingId(null);
+        speakWithBrowser(id, spokenText, requestSeq, onStart, onFailure, onEnd, "Sarah unavailable · using Default System Voice...");
+      };
+
+      await audio.play();
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        releaseSpeechDuck();
+        return;
+      }
+      if (error instanceof DOMException && error.name === "NotAllowedError" && audioRef.current) {
+        releaseSpeechDuck();
+        const blockedAudio = audioRef.current;
+        const startedAtMs = performance.now();
+        setNovaVoiceStatus("Click anywhere to hear NOVA live...");
+        const resumeOnGesture = () => {
+          window.removeEventListener("pointerdown", resumeOnGesture);
+          window.removeEventListener("keydown", resumeOnGesture);
+          if (requestSeq !== ttsRequestSeqRef.current || audioRef.current !== blockedAudio) return;
+          const extraSec = (performance.now() - startedAtMs) / 1000;
+          const dur = Number.isFinite(blockedAudio.duration) && blockedAudio.duration > 0 ? blockedAudio.duration : 0;
+          const targetTime = (seekOffsetSeconds || 0) + extraSec;
+          if (dur > 0 && targetTime >= dur - 0.75) {
+            cleanupAudioElement();
+            setSpeakingId(null);
+            setNovaVoiceStatus(readyVoiceLabel());
+            onEnd?.();
+            return;
+          }
+          if (dur > 0 && targetTime > 1.0) {
+            blockedAudio.currentTime = Math.min(targetTime, Math.max(0, dur - 0.75));
+          }
+          void blockedAudio.play().catch(() => {
+            cleanupAudioElement();
+            onFailure?.();
+          });
+        };
+        window.addEventListener("pointerdown", resumeOnGesture);
+        window.addEventListener("keydown", resumeOnGesture);
+        return;
+      }
+      if (requestSeq !== ttsRequestSeqRef.current) return;
+      cleanupAudioElement();
+      speakWithBrowser(id, spokenText, requestSeq, onStart, onFailure, onEnd, "Sarah unavailable · using Default System Voice...");
+    }
   };
 
   const copyToClipboard = async (id: string | number, text: string) => {
@@ -434,7 +798,7 @@ export default function AIConsole({ token }: Props) {
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
           prompt: text,
-          session_id: "dashboard",
+          session_id: sessionId,
           mood: "balanced",
           duration_minutes: 60,
           metadata: {
@@ -454,17 +818,23 @@ export default function AIConsole({ token }: Props) {
         content: replyContent,
         created_at: new Date().toISOString(),
         model: data.agent,
+        external_listen_url: data.data?.external_listen_url ?? null,
+        missing_from_library: Boolean(data.data?.missing_from_library),
+        resolved_song_title: data.data?.resolved_song_title ?? null,
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
       if (data.mode) setStatus(data);
+      if (data.data?.forwarded_to_admin) {
+        window.dispatchEvent(new Event("requests-refresh"));
+      }
       // Immediately refresh station state, current playing track, volume, and playlists
       window.dispatchEvent(new Event("station-refresh"));
     } catch (error) {
       const errMsg: ChatMessage = {
         id: Date.now() + 1,
         role: "assistant",
-        content: `⚠️ **Error:** ${error instanceof Error ? error.message : "Failed to get response from NOVA."}`,
+        content: `Error: ${error instanceof Error ? error.message : "Failed to get response from NOVA."}`,
         created_at: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, errMsg]);
@@ -476,7 +846,7 @@ export default function AIConsole({ token }: Props) {
   const handleClearHistory = async () => {
     if (!confirm("Are you sure you want to clear this conversation history?")) return;
     try {
-      await fetch(`${API}/ai/chat/history?session_id=dashboard`, {
+      await fetch(`${API}/ai/chat/history?session_id=${encodeURIComponent(sessionId)}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -484,7 +854,7 @@ export default function AIConsole({ token }: Props) {
         {
           id: Date.now(),
           role: "assistant",
-          content: "बातचीत का इतिहास साफ़ कर दिया गया है! NOVA आपके नए सवाल के लिए तैयार है! 🚀✨",
+          content: "बातचीत का इतिहास साफ़ कर दिया गया है! NOVA आपके नए सवाल के लिए तैयार है!",
           created_at: new Date().toISOString(),
         },
       ]);
@@ -511,7 +881,7 @@ export default function AIConsole({ token }: Props) {
           {
             id: Date.now(),
             role: "assistant",
-            content: `🔍 **Music Search:** No results found for "${search}". Try searching with another song title or artist name.`,
+            content: `Music Search: No results found for "${search}". Try searching with another song title or artist name.`,
             created_at: new Date().toISOString(),
           },
         ]);
@@ -520,7 +890,7 @@ export default function AIConsole({ token }: Props) {
       const errMsg: ChatMessage = {
         id: Date.now(),
         role: "assistant",
-        content: `⚠️ **Music Search Error:** ${error instanceof Error ? error.message : "Failed to search online music."}`,
+        content: `Music Search Error: ${error instanceof Error ? error.message : "Failed to search online music."}`,
         created_at: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, errMsg]);
@@ -610,24 +980,77 @@ export default function AIConsole({ token }: Props) {
     }
   };
 
-  // Status and on-air news polling
+  // Status and on-air news polling (active for BOTH Admin & Listeners, synced to live server offset)
   useEffect(() => {
     fetch(`${API}/ai/status`, { headers: { Authorization: `Bearer ${token}` } })
       .then((r) => (r.ok ? r.json() : null))
       .then(setStatus)
       .catch(() => undefined);
 
+    const heardStorageKey = `nova_heard_bulletins_${sessionId || "default"}`;
+    let activeBulletinKey: string | null = null;
+
+    const loadPersistedHeard = (): string[] => {
+      try {
+        const raw = window.localStorage.getItem(heardStorageKey);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed.map(String) : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const markBulletinHeard = (key: string) => {
+      heardBulletinsRef.current.add(key);
+      try {
+        const current = loadPersistedHeard().filter((k) => k !== key);
+        current.push(key);
+        window.localStorage.setItem(heardStorageKey, JSON.stringify(current.slice(-20)));
+      } catch {
+        // Ignore storage errors
+      }
+    };
+
+    const sliceBulletsFromElapsed = (bullets: string[], elapsedSec: number): string[] => {
+      if (elapsedSec <= 2.0) return bullets;
+      let cumulative = 0;
+      const remaining: string[] = [];
+      for (const bullet of bullets) {
+        const cleaned = cleanForSpeech(bullet);
+        const estimatedSec = Math.max(3.5, cleaned.length / 13.5);
+        cumulative += estimatedSec;
+        if (cumulative > elapsedSec + 0.5) {
+          remaining.push(bullet);
+        }
+      }
+      return remaining;
+    };
+
     const checkScheduledNews = async () => {
       try {
         const result = await fetch(`${API}/ai/news/on-air`, { headers: { Authorization: `Bearer ${token}` } });
         if (!result.ok) return;
         const bulletin = (await result.json()) as OnAirNews | null;
-        if (!bulletin || !bulletin.bullets.length) return;
+        if (!bulletin || !bulletin.bullets.length) {
+          if (activeBulletinKey !== null) {
+            pendingBulletinsRef.current.delete(activeBulletinKey);
+            activeBulletinKey = null;
+            stopActiveSpeech();
+          }
+          return;
+        }
         const bulletinKey = `${bulletin.schedule_id}-${bulletin.broadcast_at}`;
-        if (heardBulletinsRef.current.has(bulletinKey) || pendingBulletinsRef.current.has(bulletinKey)) return;
+        if (
+          heardBulletinsRef.current.has(bulletinKey) ||
+          pendingBulletinsRef.current.has(bulletinKey) ||
+          loadPersistedHeard().includes(bulletinKey)
+        ) {
+          return;
+        }
         pendingBulletinsRef.current.add(bulletinKey);
+        activeBulletinKey = bulletinKey;
 
-        const announcement = `📢 **News Bulletin:**\n\n${bulletin.bullets.map((b) => `• ${b}`).join("\n")}`;
+        const announcement = `आज की ताज़ा ख़बरें:\n\n${bulletin.bullets.map((b, idx) => `${idx + 1}. ${b}`).join("\n")}`;
         const newsMsg: ChatMessage = {
           id: Date.now(),
           role: "assistant",
@@ -641,43 +1064,171 @@ export default function AIConsole({ token }: Props) {
         const finishBulletin = () => {
           if (finished) return;
           finished = true;
-          heardBulletinsRef.current.add(bulletinKey);
+          markBulletinHeard(bulletinKey);
           pendingBulletinsRef.current.delete(bulletinKey);
-          void fetch(`${API}/ai/news/completed`, {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ schedule_id: bulletin.schedule_id }),
-          })
-            .then(() => {
-              window.dispatchEvent(new Event("station-refresh"));
+          if (activeBulletinKey === bulletinKey) {
+            activeBulletinKey = null;
+          }
+          if (!isListener) {
+            void fetch(`${API}/ai/news/completed`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ schedule_id: bulletin.schedule_id }),
             })
-            .catch(() => undefined);
+              .then(async (res) => {
+                if (res.ok) {
+                  const nextState = await res.json().catch(() => null);
+                  if (nextState) {
+                    window.dispatchEvent(new CustomEvent("station-state-update", { detail: nextState }));
+                  }
+                }
+              })
+              .finally(() => {
+                window.dispatchEvent(new Event("station-refresh"));
+              });
+          } else {
+            window.dispatchEvent(new Event("station-refresh"));
+          }
         };
 
-        speak(newsMsg.id, announcement, undefined, finishBulletin, finishBulletin);
+        if (ttsConfigReadyRef.current) {
+          await ttsConfigReadyRef.current;
+        }
+        const elapsedSec = Math.max(0, Number(bulletin.elapsed_seconds ?? 0));
+        const useSarah =
+          selectedElevenVoiceRef.current === SARAH_VOICE_ID && ttsConfiguredRef.current !== false;
+
+        if (useSarah) {
+          void speak(newsMsg.id, announcement, undefined, finishBulletin, finishBulletin, elapsedSec);
+        } else {
+          const remainingBullets = sliceBulletsFromElapsed(bulletin.bullets, elapsedSec);
+          if (!remainingBullets.length) {
+            finishBulletin();
+            return;
+          }
+          const prefix = elapsedSec <= 2.0 ? "आज की ताज़ा ख़बरें:\n\n" : "";
+          const spokenSlice = `${prefix}${remainingBullets.map((b, idx) => `${idx + 1}. ${b}`).join("\n")}`;
+          void speak(newsMsg.id, spokenSlice, undefined, finishBulletin, finishBulletin, 0);
+        }
       } catch {
         // Best effort
       }
     };
 
-    void checkScheduledNews();
+    let activeAnnouncementId: string | null = null;
+
+    const checkOnAirAnnouncement = async () => {
+      try {
+        const result = await fetch(`${API}/ai/announcement/on-air`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!result.ok) return;
+        const announcement = (await result.json()) as OnAirAnnouncement | null;
+        if (!announcement || !announcement.text?.trim()) {
+          if (activeAnnouncementId !== null) {
+            pendingAnnouncementsRef.current.delete(activeAnnouncementId);
+            activeAnnouncementId = null;
+          }
+          return;
+        }
+        const key = announcement.announcement_id;
+        if (heardAnnouncementsRef.current.has(key) || pendingAnnouncementsRef.current.has(key)) {
+          return;
+        }
+        pendingAnnouncementsRef.current.add(key);
+        activeAnnouncementId = key;
+
+        const msgId = Date.now() + 7;
+        setMessages((prev) => {
+          const last = prev[prev.length - 1];
+          if (last && last.role === "assistant" && last.content.trim() === announcement.text.trim()) {
+            return prev;
+          }
+          return [
+            ...prev,
+            {
+              id: msgId,
+              role: "assistant",
+              content: announcement.text,
+              created_at: new Date().toISOString(),
+              model: `nova-${announcement.kind}`,
+            },
+          ];
+        });
+
+        let done = false;
+        const finishAnnouncement = () => {
+          if (done) return;
+          done = true;
+          heardAnnouncementsRef.current.add(key);
+          pendingAnnouncementsRef.current.delete(key);
+          if (activeAnnouncementId === key) {
+            activeAnnouncementId = null;
+          }
+          releaseSpeechDuck();
+          if (!isListener) {
+            void fetch(`${API}/ai/announcement/completed`, {
+              method: "POST",
+              headers: { Authorization: `Bearer ${token}` },
+            })
+              .then(async (res) => {
+                if (res.ok) {
+                  const nextState = await res.json().catch(() => null);
+                  if (nextState) {
+                    window.dispatchEvent(new CustomEvent("station-state-update", { detail: nextState }));
+                  }
+                }
+              })
+              .finally(() => {
+                window.dispatchEvent(new Event("station-refresh"));
+              });
+          } else {
+            window.dispatchEvent(new Event("station-refresh"));
+          }
+        };
+
+        if (ttsConfigReadyRef.current) {
+          await ttsConfigReadyRef.current;
+        }
+        speechDuckPercentRef.current = announcement.duck_volume ?? 25;
+        acquireSpeechDuck(speechDuckPercentRef.current);
+        const elapsedSec = Math.max(0, Number(announcement.elapsed_seconds ?? 0));
+        void speak(msgId, announcement.text, undefined, finishAnnouncement, finishAnnouncement, elapsedSec);
+      } catch {
+        // Best effort
+      }
+    };
+
     const handleStationRefresh = () => {
       void checkScheduledNews();
+      void checkOnAirAnnouncement();
     };
+    void checkScheduledNews();
+    void checkOnAirAnnouncement();
     window.addEventListener("station-refresh", handleStationRefresh);
-    const scheduledNewsTimer = window.setInterval(() => void checkScheduledNews(), 4000);
+    const scheduledNewsTimer = window.setInterval(() => {
+      void checkScheduledNews();
+      void checkOnAirAnnouncement();
+    }, 2500);
 
     return () => {
       voiceActiveRef.current = false;
       if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
       recognitionRef.current?.abort();
+      if (activeBulletinKey) {
+        pendingBulletinsRef.current.delete(activeBulletinKey);
+      }
+      if (activeAnnouncementId) {
+        pendingAnnouncementsRef.current.delete(activeAnnouncementId);
+      }
+      stopActiveSpeech();
       window.removeEventListener("station-refresh", handleStationRefresh);
       window.clearInterval(scheduledNewsTimer);
     };
-  }, [token]);
+  }, [token, isListener, sessionId]);
 
   // Markdown renderer component
   const renderFormattedContent = (content: string) => {
@@ -819,7 +1370,9 @@ export default function AIConsole({ token }: Props) {
             <div className="flex items-center gap-2">
               <h2 className="text-base font-bold text-white">NOVA · Live AI Studio</h2>
               <span className="badge-turquoise text-[10px] py-0.5 px-2">
-                🎙️ Indian Female Voice
+                {ttsStatus?.configured && selectedElevenVoiceId === SARAH_VOICE_ID
+                  ? "Sarah Female RJ Voice"
+                  : "Default System Female Voice"}
               </span>
             </div>
             <p className="text-xs text-slate-400">
@@ -828,7 +1381,25 @@ export default function AIConsole({ token }: Props) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {canChangeVoice && !isListener && (
+            <div className="w-[180px]" title="Select Female RJ Voice">
+              <GlassSelect<string>
+                value={selectedElevenVoiceId}
+                onChange={handleSelectElevenVoice}
+                size="sm"
+                searchable={false}
+                menuMinWidth={190}
+                ariaLabel="Select Female RJ Voice"
+                options={[
+                  { value: SYSTEM_VOICE_ID, label: "Default System Voice" },
+                  ...(ttsStatus?.configured
+                    ? [{ value: SARAH_VOICE_ID, label: "Sarah" }]
+                    : []),
+                ]}
+              />
+            </div>
+          )}
           {speakingId && (
             <button
               onClick={stopSpeaking}
@@ -908,6 +1479,28 @@ export default function AIConsole({ token }: Props) {
                 <div className="leading-relaxed text-sm">
                   {isUser ? <p className="whitespace-pre-wrap">{msg.content}</p> : renderFormattedContent(msg.content)}
                 </div>
+
+                {!isUser && (msg.external_listen_url || (msg.missing_from_library && msg.resolved_song_title)) && (
+                  <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs">
+                    {msg.missing_from_library && msg.resolved_song_title && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#00CEC8]/40 bg-[#00CEC8]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#00CEC8]">
+                        Queued Same Artist: {msg.resolved_song_title}
+                      </span>
+                    )}
+                    {msg.external_listen_url && (
+                      <a
+                        href={msg.external_listen_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[#FF9C5F]/45 bg-[#FF9C5F]/15 px-3 py-1 text-[11px] font-semibold text-[#FF9C5F] transition hover:bg-[#FF9C5F]/25"
+                        title="Personal listening link only (not broadcast on station air)"
+                      >
+                        <ExternalLink size={12} />
+                        <span>Listen on YouTube (Personal)</span>
+                      </a>
+                    )}
+                  </div>
+                )}
 
                 {/* Action Bar for AI replies */}
                 {!isUser && (
@@ -1039,29 +1632,33 @@ export default function AIConsole({ token }: Props) {
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/10">
           <div className="flex items-center gap-1.5 text-xs text-[#00CEC8] font-medium">
             <Waves size={13} className="text-[#00CEC8] animate-pulse" />
-            <span>{novaVoiceStatus}</span>
+            <span>
+              {isListener ? `${novaVoiceStatus} · Queries forwarded to Admin` : novaVoiceStatus}
+            </span>
           </div>
 
-          <form onSubmit={findMusic} className="flex items-center gap-1.5">
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search online music..."
-              className="glass-input py-1 pl-2.5 pr-2 text-xs text-slate-200 placeholder-slate-500 focus:outline-none w-44 md:w-56"
-            />
-            <button
-              type="submit"
-              disabled={searchLoading}
-              className="rounded-lg bg-[#00CEC8] hover:bg-[#00b5af] px-3 py-1 text-xs font-bold text-[#032023] transition"
-            >
-              {searchLoading ? <LoaderCircle size={12} className="animate-spin" /> : <Search size={12} />}
-              <span>Find</span>
-            </button>
-          </form>
+          {!isListener && (
+            <form onSubmit={findMusic} className="flex items-center gap-1.5">
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search online music..."
+                className="glass-input py-1 pl-2.5 pr-2 text-xs text-slate-200 placeholder-slate-500 focus:outline-none w-44 md:w-56"
+              />
+              <button
+                type="submit"
+                disabled={searchLoading}
+                className="rounded-lg bg-[#00CEC8] hover:bg-[#00b5af] px-3 py-1 text-xs font-bold text-[#032023] transition"
+              >
+                {searchLoading ? <LoaderCircle size={12} className="animate-spin" /> : <Search size={12} />}
+                <span>Find</span>
+              </button>
+            </form>
+          )}
         </div>
 
         {/* Music Search Results Accordion */}
-        {results.length > 0 && (
+        {!isListener && results.length > 0 && (
           <div className="max-h-36 space-y-1.5 overflow-y-auto rounded-xl border border-white/10 bg-slate-950/70 backdrop-blur-md p-2">
             <div className="flex items-center justify-between pb-1 text-[11px] font-semibold text-slate-400">
               <span>Music Results ({results.length})</span>

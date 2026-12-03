@@ -34,13 +34,28 @@ class MediaRef:
     artist: str = "Unknown Artist"
     duration_seconds: float = 0.0
     available: bool = True
+    engagement_score: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "title": self.title, "artist": self.artist, "duration_seconds": self.duration_seconds, "available": self.available}
+        return {
+            "id": self.id,
+            "title": self.title,
+            "artist": self.artist,
+            "duration_seconds": self.duration_seconds,
+            "available": self.available,
+            "engagement_score": self.engagement_score,
+        }
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "MediaRef":
-        return cls(id=int(value["id"]), title=str(value["title"]), artist=str(value.get("artist", "Unknown Artist")), duration_seconds=float(value.get("duration_seconds", 0)), available=bool(value.get("available", True)))
+        return cls(
+            id=int(value["id"]),
+            title=str(value["title"]),
+            artist=str(value.get("artist", "Unknown Artist")),
+            duration_seconds=float(value.get("duration_seconds", 0)),
+            available=bool(value.get("available", True)),
+            engagement_score=float(value.get("engagement_score", 0.0)),
+        )
 
 
 @dataclass(frozen=True, slots=True)

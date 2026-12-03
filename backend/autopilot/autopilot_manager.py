@@ -56,6 +56,7 @@ class AutopilotManager:
         async with self._lifecycle_lock:
             if self.running:
                 return
+            self._last_recovery_at = None
             await self._state_manager.restore()
             await self._state_manager.update(lambda state: state.evolve(autopilot_enabled=True, manual_override=False, current_mode="AUTOPILOT"))
             await self._subscribe()
@@ -78,6 +79,9 @@ class AutopilotManager:
         await self._event_bus.publish(AutopilotEvent(event_type, source="autopilot_manager"))
         logger.info("Autopilot manager stopped", extra={"manual_override": manual_override})
 
+    def _recovery_cooling_down(self, now: datetime) -> bool:
+        return self._last_recovery_at is not None and now - self._last_recovery_at < timedelta(seconds=30)
+
     async def run_once(self) -> AutopilotAction:
         """Refresh state, poll monitors/schedules, and dispatch one service action."""
         external = await self._state_provider()
@@ -88,6 +92,12 @@ class AutopilotManager:
         await self._state_manager.replace(state)
         await self._schedule_executor.poll()
         action = self._decision_engine.decide(await self._state_manager.snapshot())
+        if action.action_type is ActionType.RECOVER_PLAYBACK:
+            now = datetime.now(timezone.utc)
+            if self._recovery_cooling_down(now):
+                logger.debug("Autopilot recovery action suppressed during cooldown", extra={"correlation_id": action.correlation_id})
+                return AutopilotAction(ActionType.NO_ACTION, "Autopilot recovery suppressed during cooldown", priority=1000)
+            self._last_recovery_at = now
         await self._dispatch(action)
         return action
 
@@ -122,7 +132,7 @@ class AutopilotManager:
         if not state.autopilot_enabled or state.manual_override:
             return
         now = datetime.now(timezone.utc)
-        if self._last_recovery_at and now - self._last_recovery_at < timedelta(seconds=30):
+        if self._recovery_cooling_down(now):
             logger.warning("Autopilot recovery suppressed during cooldown", extra={"correlation_id": event.correlation_id})
             return
         self._last_recovery_at = now

@@ -8,11 +8,12 @@ from uuid import uuid4
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
-from api.deps import SessionDep, UserDep
+from api.deps import STUDIO_ROLES, SessionDep, StudioDep, UserDep
 from core.config import settings
 from repositories.radio import RadioRepository
-from schemas.radio import BatchUploadOut, SongCreate, SongOut
+from schemas.radio import BatchUploadOut, CatalogSongOut, SongCreate, SongOut
 from services.radio import RadioService
+from websocket.manager import manager
 
 router = APIRouter(prefix="/library", tags=["library"])
 _allowed_content_types = {
@@ -150,6 +151,19 @@ def _parse_mp3_frame(data: bytes, offset: int) -> tuple[int, int, int, int, int]
     return flen, spf, sr, ver_bits, chan
 
 
+def _skip_id3v2_offset(data: bytes) -> int:
+    """Return byte offset past any leading ID3v2 tag."""
+    if len(data) >= 10 and data[:3] == b"ID3":
+        tag_size = (
+            ((data[6] & 0x7F) << 21)
+            | ((data[7] & 0x7F) << 14)
+            | ((data[8] & 0x7F) << 7)
+            | (data[9] & 0x7F)
+        )
+        return min(len(data), 10 + tag_size + (10 if (data[5] & 0x10) else 0))
+    return 0
+
+
 def _read_mp3_duration(path: Path) -> float:
     """Compute MP3 duration in seconds using Xing/VBRI headers or MPEG frame scanning."""
     try:
@@ -157,10 +171,7 @@ def _read_mp3_duration(path: Path) -> float:
     except OSError:
         return 0.0
     size = len(data)
-    offset = 0
-    if size >= 10 and data[:3] == b"ID3":
-        tag_size = ((data[6] & 0x7F) << 21) | ((data[7] & 0x7F) << 14) | ((data[8] & 0x7F) << 7) | (data[9] & 0x7F)
-        offset = 10 + tag_size + (10 if (data[5] & 0x10) else 0)
+    offset = _skip_id3v2_offset(data)
     total_dur = 0.0
     frames = 0
     i = offset
@@ -241,12 +252,8 @@ def _read_ogg_duration(path: Path) -> float:
     return round(granule / sr, 2) if granule > 0 else 0.0
 
 
-def _read_mp4_duration(path: Path) -> float:
-    """Return M4A/MP4/AAC duration in seconds from the moov/mvhd box."""
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return 0.0
+def _read_mp4_duration_bytes(data: bytes) -> float:
+    """Return M4A/MP4/AAC-in-MP4 duration in seconds from the moov/mvhd box."""
     size = len(data)
     pos = 0
     while pos + 8 <= size:
@@ -286,6 +293,71 @@ def _read_mp4_duration(path: Path) -> float:
     return 0.0
 
 
+def _read_mp4_duration(path: Path) -> float:
+    """Return M4A/MP4/AAC duration in seconds from the moov/mvhd box."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return 0.0
+    return _read_mp4_duration_bytes(data)
+
+
+_ADTS_SAMPLE_RATES = (
+    96000, 88200, 64000, 48000, 44100, 32000,
+    24000, 22050, 16000, 12000, 11025, 8000, 7350,
+)
+
+
+def _parse_adts_frame(data: bytes, offset: int) -> tuple[int, int, int] | None:
+    """Parse one ADTS AAC header and return (frame_bytes, samples_in_frame, sample_rate)."""
+    if offset + 7 > len(data) or data[offset] != 0xFF or (data[offset + 1] & 0xF6) != 0xF0:
+        return None
+    sr_idx = (data[offset + 2] >> 2) & 0x0F
+    if sr_idx >= len(_ADTS_SAMPLE_RATES):
+        return None
+    sample_rate = _ADTS_SAMPLE_RATES[sr_idx]
+    frame_length = (
+        ((data[offset + 3] & 0x03) << 11)
+        | (data[offset + 4] << 3)
+        | ((data[offset + 5] >> 5) & 0x07)
+    )
+    min_header = 7 if (data[offset + 1] & 0x01) else 9
+    if frame_length < min_header:
+        return None
+    rdb_blocks = (data[offset + 6] & 0x03) + 1
+    return frame_length, rdb_blocks * 1024, sample_rate
+
+
+def _read_aac_duration(path: Path) -> float:
+    """Compute AAC duration in seconds from ADTS frame headers or MP4 container boxes."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return 0.0
+    if len(data) >= 8 and data[4:8] == b"ftyp":
+        return _read_mp4_duration_bytes(data)
+    size = len(data)
+    total_dur = 0.0
+    frames = 0
+    i = _skip_id3v2_offset(data)
+    while i + 7 <= size:
+        parsed = _parse_adts_frame(data, i)
+        if parsed:
+            flen, samples, sr = parsed
+            if frames == 0:
+                has_next_lock = i + flen + 7 <= size and _parse_adts_frame(data, i + flen) is not None
+                near_eof = size - (i + flen) <= 256
+                if not has_next_lock and not near_eof:
+                    i += 1
+                    continue
+            frames += 1
+            total_dur += samples / sr
+            i += flen
+            continue
+        i += 1
+    return round(total_dur, 2) if frames >= 1 else 0.0
+
+
 def detect_audio_duration(path: Path) -> float:
     """Detect duration in seconds across supported audio formats."""
     ext = path.suffix.lower()
@@ -293,6 +365,8 @@ def detect_audio_duration(path: Path) -> float:
         return _read_wav_duration(path)
     if ext == ".mp3":
         return _read_mp3_duration(path)
+    if ext == ".aac":
+        return _read_aac_duration(path)
     if ext == ".flac":
         return _read_flac_duration(path)
     if ext == ".ogg":
@@ -303,22 +377,23 @@ def detect_audio_duration(path: Path) -> float:
 
 
 def _detect_metadata(path: Path, original_filename: str) -> tuple[str, str, float]:
-    """Read MP3 embedded tags and audio duration across formats, with a filename fallback."""
+    """Read embedded ID3 tags and audio duration across formats, with a filename fallback."""
     fallback_title, fallback_artist = _fallback_name(original_filename)
-    title, artist = _read_id3v2(path) if path.suffix.lower() == ".mp3" else (None, None)
+    title, artist = _read_id3v2(path) if path.suffix.lower() in {".mp3", ".aac"} else (None, None)
     duration = detect_audio_duration(path)
     return title or fallback_title, artist or fallback_artist, duration
 
 
-@router.get("/songs", response_model=list[SongOut])
-async def list_songs(session: SessionDep, _: UserDep, q: str | None = Query(default=None, max_length=100)) -> list[SongOut]:
-    """List searchable library assets."""
-    return list(await RadioRepository(session).list_songs(q))
-
-
-@router.post("/songs", response_model=SongOut, status_code=201)
-async def upload_song(session: SessionDep, user: UserDep, file: UploadFile = File(...), title: str | None = Form(None), artist: str | None = Form(None), genre: str | None = Form(None), duration_seconds: float | None = Form(None)) -> SongOut:
-    """Store an audio upload and automatically derive its metadata when omitted."""
+async def _persist_uploaded_song(
+    session: SessionDep,
+    user: StudioDep,
+    file: UploadFile,
+    title: str | None = None,
+    artist: str | None = None,
+    genre: str | None = None,
+    duration_seconds: float | None = None,
+) -> SongOut:
+    """Validate, store, deduplicate, and persist a single uploaded audio asset."""
     if not _is_audio_file(file):
         raise HTTPException(status_code=415, detail=f"Unsupported audio file: {file.filename or 'file'}. Accepted formats: MP3, WAV, OGG, M4A, FLAC, AAC.")
     extension = Path(file.filename or "audio.bin").suffix.lower()
@@ -335,7 +410,6 @@ async def upload_song(session: SessionDep, user: UserDep, file: UploadFile = Fil
     resolved_title = title.strip() if title and title.strip() else detected_title
     resolved_artist = artist.strip() if artist and artist.strip() else detected_artist
 
-    # Check for duplicate song in library
     existing = await RadioRepository(session).find_duplicate_song(resolved_title, resolved_artist)
     if existing:
         destination.unlink(missing_ok=True)
@@ -356,8 +430,33 @@ async def upload_song(session: SessionDep, user: UserDep, file: UploadFile = Fil
     return song
 
 
+@router.get("/catalog", response_model=list[CatalogSongOut])
+async def list_catalog_songs(
+    session: SessionDep,
+    _: UserDep,
+    q: str | None = Query(default=None, max_length=100),
+) -> list[CatalogSongOut]:
+    """List read-only library tracks for listeners and studio operators."""
+    songs = await RadioRepository(session).list_songs(q)
+    return [CatalogSongOut.model_validate(song, from_attributes=True) for song in songs]
+
+
+@router.get("/songs", response_model=list[SongOut])
+async def list_songs(session: SessionDep, _: StudioDep, q: str | None = Query(default=None, max_length=100)) -> list[SongOut]:
+    """List searchable library assets."""
+    return list(await RadioRepository(session).list_songs(q))
+
+
+@router.post("/songs", response_model=SongOut, status_code=201)
+async def upload_song(session: SessionDep, user: StudioDep, file: UploadFile = File(...), title: str | None = Form(None), artist: str | None = Form(None), genre: str | None = Form(None), duration_seconds: float | None = Form(None)) -> SongOut:
+    """Store an audio upload and automatically derive its metadata when omitted."""
+    song = await _persist_uploaded_song(session, user, file, title, artist, genre, duration_seconds)
+    await manager.broadcast({"type": "library_updated", "action": "uploaded", "song_ids": [song.id]})
+    return song
+
+
 @router.post("/songs/batch", response_model=BatchUploadOut, status_code=201)
-async def upload_songs(session: SessionDep, user: UserDep, files: list[UploadFile] = File(...)) -> BatchUploadOut:
+async def upload_songs(session: SessionDep, user: StudioDep, files: list[UploadFile] = File(...)) -> BatchUploadOut:
     """Upload multiple audio files, filtering out non-audio files and skipping songs already present in library."""
     if not files:
         raise HTTPException(status_code=422, detail="Choose at least one audio file")
@@ -368,19 +467,18 @@ async def upload_songs(session: SessionDep, user: UserDep, files: list[UploadFil
             status_code=415,
             detail=f"No valid audio files found. Skipped non-audio/shortcut file(s): {', '.join(invalid_names[:5])}. Please select MP3, WAV, OGG, M4A, FLAC, or AAC files.",
         )
-    if len(valid_files) > 50:
-        raise HTTPException(status_code=422, detail="Upload up to 50 audio files at a time")
+    if len(valid_files) > 100:
+        raise HTTPException(status_code=422, detail="Upload up to 100 audio files at a time")
 
     uploaded_songs: list[SongOut] = []
     duplicate_names: list[str] = []
 
     for file in valid_files:
         try:
-            song = await upload_song(session, user, file, None, None, None, None)
+            song = await _persist_uploaded_song(session, user, file, None, None, None, None)
             uploaded_songs.append(song)
         except HTTPException as exc:
             if exc.status_code == 409:
-                # Extract clean song identifier from error detail or filename
                 duplicate_names.append(file.filename or "Track")
             else:
                 raise
@@ -391,6 +489,11 @@ async def upload_songs(session: SessionDep, user: UserDep, files: list[UploadFil
             detail=f"Already present in library: {', '.join(duplicate_names)}",
         )
 
+    if uploaded_songs:
+        await manager.broadcast(
+            {"type": "library_updated", "action": "uploaded", "song_ids": [song.id for song in uploaded_songs]}
+        )
+
     return BatchUploadOut(
         uploaded=uploaded_songs,
         duplicates=duplicate_names,
@@ -399,8 +502,12 @@ async def upload_songs(session: SessionDep, user: UserDep, files: list[UploadFil
 
 
 @router.get("/songs/{song_id}/stream")
-async def stream_song(song_id: int, session: SessionDep, _: UserDep) -> FileResponse:
-    """Stream one authorized local audio asset for browser-based monitoring."""
+async def stream_song(song_id: int, session: SessionDep, user: UserDep) -> FileResponse:
+    """Stream one authorized local audio asset; listeners may stream only the live on-air track."""
+    if user.role not in STUDIO_ROLES:
+        state = await RadioService(session).state()
+        if not state.current_song or state.current_song.id != song_id:
+            raise HTTPException(status_code=403, detail="Listeners can only stream the currently broadcasting track")
     song = await RadioRepository(session).get_song(song_id)
     if not song:
         raise HTTPException(status_code=404, detail="Song not found")
@@ -411,7 +518,7 @@ async def stream_song(song_id: int, session: SessionDep, _: UserDep) -> FileResp
 
 
 @router.delete("/songs", status_code=200)
-async def delete_all_songs(session: SessionDep, user: UserDep) -> dict[str, int]:
+async def delete_all_songs(session: SessionDep, user: StudioDep) -> dict[str, int]:
     """Delete all library songs, clean up local files, and clear the live queue."""
     repository = RadioRepository(session)
     songs = await repository.list_songs()
@@ -422,11 +529,12 @@ async def delete_all_songs(session: SessionDep, user: UserDep) -> dict[str, int]
     count = await repository.delete_all_songs()
     await RadioService(session).clear_queue(actor=user.email)
     await RadioService(session).log("library", f"Deleted all {count} songs", user.email, {"count": count})
+    await manager.broadcast({"type": "library_updated", "action": "cleared"})
     return {"deleted": count}
 
 
 @router.delete("/songs/{song_id}", status_code=204)
-async def delete_song(song_id: int, session: SessionDep, user: UserDep) -> None:
+async def delete_song(song_id: int, session: SessionDep, user: StudioDep) -> None:
     """Delete a library record and its stored file when owned by local media."""
     repository = RadioRepository(session)
     song = await repository.get_song(song_id)
@@ -437,3 +545,4 @@ async def delete_song(song_id: int, session: SessionDep, user: UserDep) -> None:
     if path.is_file() and settings.media_path in path.resolve().parents:
         path.unlink(missing_ok=True)
     await RadioService(session).log("library", f"Deleted {song.title}", user.email, {"song_id": song_id})
+    await manager.broadcast({"type": "library_updated", "action": "deleted", "song_id": song_id})

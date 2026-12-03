@@ -19,6 +19,7 @@ INDIA_RSS_FEEDS = [
     "https://indianexpress.com/section/india/feed/",
     "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en",
 ]
+HINDI_RSS_FEED = "https://news.google.com/rss?hl=hi&gl=IN&ceid=IN:hi"
 
 _STOPWORDS = {
     "the", "and", "for", "with", "from", "that", "this", "into", "over", "after",
@@ -26,6 +27,35 @@ _STOPWORDS = {
 }
 _HISTORY_LIMIT = 180
 _RECENT_HEADLINES_MEM: list[str] = []
+
+_SIMPLE_HINDI_FALLBACK_HEADLINES = [
+    "देश के कई हिस्सों में आज कारोबार और बाजार सामान्य रूप से खुले हैं।",
+    "कई राज्यों में नई सड़क और रेलवे योजनाओं पर तेजी से काम चल रहा है।",
+    "भारत में साफ ऊर्जा और सौर बिजली बढ़ाने के नए कदम उठाए जा रहे हैं।",
+    "देश के ज़्यादातर शहरों में आज मौसम सामान्य और साफ रहने की उम्मीद है।",
+]
+_SIMPLE_HINDI_WEATHER_BULLET = (
+    "मौसम अपडेट: देश के ज़्यादातर हिस्सों में आज मौसम सामान्य रहने की उम्मीद है, "
+    "बाहर निकलने से पहले अपने शहर का मौसम ज़रूर देख लें।"
+)
+_SIMPLE_HINDI_STATION_BULLET = (
+    "RadioPilot AI पर अपने पसंदीदा गाने सुनते रहिए, हम जल्द ही अगली ताज़ा ख़बरों के साथ फिर लौटेंगे।"
+)
+_SIMPLE_HINDI_NO_HEADLINES_BULLET = (
+    "फिलहाल ताज़ा ख़बरें उपलब्ध नहीं हैं, लेकिन जल्द ही नए अपडेट के साथ हम फिर लौटेंगे।"
+)
+
+_SIMPLE_HINDI_NEWS_PROMPT = """आप RadioPilot AI की फ़ीमेल रेडियो होस्ट NOVA के लिए समाचार बुलेटिन लिख रही हैं।
+नीचे दी गई हर ख़बर को बेहद सरल, साफ और आसान बोलचाल की हिंदी (देवनागरी लिपि) में अनुवाद करके लिखें।
+
+कड़े नियम:
+1. हर ख़बर सिर्फ़ और सिर्फ़ सरल रोज़मर्रा की हिंदी में लिखें (जैसे आम बातचीत में बोली जाती है)।
+2. कठिन, भारी या किताबी संस्कृत शब्दों का इस्तेमाल बिल्कुल न करें। जैसे 'ताज़ातरीन', 'श्रोतागण', 'संबोधित', 'प्रस्तुत', 'हर्षोल्लास', 'उल्लेखनीय', 'अधिसूचना', 'कार्यान्वयन', 'आधिकारिक', 'संशोधित', 'समारोह', 'निरीक्षण', 'प्रतिबंधित', 'विस्तारपूर्वक', 'परिणामस्वरूप' जैसे शब्द कभी न लिखें। उनकी जगह 'ताज़ा ख़बर', 'बयान', 'नियम', 'शुरू', 'खास', 'जांच', 'रोक', 'सरकारी' जैसे आसान शब्द लिखें।
+3. हर ख़बर का असली तथ्य और मतलब बिल्कुल सही रखें, अपनी तरफ़ से कोई झूठी बात न जोड़ें।
+4. हर ख़बर को 1 छोटे, साफ और बोलने में आसान वाक्य में लिखें।
+5. शहर, राज्य, संस्था या नेता के नाम साफ मानक हिंदी में लिखें (जैसे भारत, दिल्ली, मुंबई, इसरो, रेलवे)। कभी भी एक शब्द में हिंदी और अंग्रेज़ी अक्षर न मिलाएं।
+6. कोई इमोजी, डैश (-, —, –), स्टार (*) या एक्स्ट्रा कमेंट न लिखें।
+7. आउटपुट में सिर्फ़ एक वैध JSON array लौटाएं जिसमें उतनी ही हिंदी ख़बरें हों जितनी इनपुट में हैं, जैसे: ["पहली ख़बर...", "दूसरी ख़बर..."]।"""
 
 
 def _history_file() -> Path:
@@ -75,14 +105,14 @@ def _clean_headline(raw: str) -> str:
 
 def _headline_tokens(text: str) -> set[str]:
     """Extract meaningful lowercase tokens for duplicate-story detection."""
-    words = re.findall(r"[a-z0-9]+", text.lower())
+    words = re.findall(r"[a-z0-9\u0900-\u097F]+", text.lower())
     return {w for w in words if len(w) >= 3 and w not in _STOPWORDS}
 
 
 def _is_similar_headline(candidate: str, existing: str) -> bool:
     """Return True when two headlines describe the same story."""
-    c_norm = re.sub(r"[^a-z0-9]+", " ", candidate.lower()).strip()
-    e_norm = re.sub(r"[^a-z0-9]+", " ", existing.lower()).strip()
+    c_norm = re.sub(r"[^a-z0-9\u0900-\u097F]+", " ", candidate.lower()).strip()
+    e_norm = re.sub(r"[^a-z0-9\u0900-\u097F]+", " ", existing.lower()).strip()
     if not c_norm or not e_norm:
         return False
     if c_norm == e_norm or c_norm in e_norm or e_norm in c_norm:
@@ -96,8 +126,37 @@ def _is_similar_headline(candidate: str, existing: str) -> bool:
     return (overlap / smaller) >= 0.55
 
 
+def _is_hindi_text(text: str) -> bool:
+    """Return True when the text is primarily written in Devanagari Hindi script."""
+    deva_count = len(re.findall(r"[\u0900-\u097F]", text))
+    latin_count = len(re.findall(r"[A-Za-z]", text))
+    return deva_count >= 8 and deva_count >= latin_count
+
+
+def _strip_json_and_list_prefix(raw: str) -> list[str]:
+    """Extract bullet strings from either a JSON array response or numbered text lines."""
+    text = raw.strip()
+    if not text:
+        return []
+    fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+    array_match = re.search(r"\[[\s\S]*\]", fenced)
+    if array_match:
+        try:
+            parsed = json.loads(array_match.group(0))
+            if isinstance(parsed, list):
+                return [str(item).strip() for item in parsed if str(item).strip()]
+        except Exception:
+            pass
+    lines: list[str] = []
+    for line in fenced.splitlines():
+        cleaned = re.sub(r"^\s*(?:\d+[.)]|[•\-*]+)\s*", "", line).strip().strip('"').strip("'").rstrip(",")
+        if cleaned and len(cleaned) >= 6:
+            lines.append(cleaned)
+    return lines
+
+
 class NewsTool:
-    """Format verified pan-India news into concise, non-repeating broadcast bulletins."""
+    """Format verified pan-India news into concise, non-repeating simple Hindi bulletins."""
 
     @staticmethod
     def extract_headlines(prompt: str, supplied: list[str]) -> list[str]:
@@ -107,21 +166,29 @@ class NewsTool:
             return combined[:5]
         return [part.strip(" -•\t") for part in re.split(r"[\n;]+", prompt) if part.strip() and len(part.strip()) > 8][:5]
 
+    @staticmethod
+    def _clean_hindi_line(text: str) -> str:
+        """Normalize whitespace, punctuation, and Hindi spelling on one bulletin line."""
+        from agents.llm_gateway import sanitize_nova_reply
+
+        cleaned = sanitize_nova_reply(text)
+        cleaned = re.sub(r"^\s*(?:\d+[.)]|[•\-*]+)\s*", "", cleaned).strip()
+        cleaned = cleaned.strip('"').strip("'").strip()
+        if cleaned and cleaned[-1] not in ".!?।":
+            cleaned = f"{cleaned}।"
+        return cleaned
+
     @classmethod
     def bulletin(cls, headlines: list[str], prompt: str = "") -> str:
-        """Produce a time-stamped, attribution-safe hourly bulletin."""
-        clean = cls.extract_headlines(prompt, headlines)
+        """Produce a time-stamped, attribution-safe hourly bulletin in simple Hindi."""
+        extracted = cls.extract_headlines(prompt, headlines)
+        hindi_clean = [cls._clean_hindi_line(item) for item in extracted if _is_hindi_text(item)]
         timestamp = datetime.now().strftime("%I:%M %p")
-        if not clean:
-            clean = [
-                "Indian markets hold steady amid strong domestic manufacturing and services activity",
-                "National highway and rail modernisation projects expand connectivity across multiple Indian states",
-                "Clean energy investments accelerate with new solar and grid capacity additions across India",
-                "Weather update: seasonal temperatures and clear skies expected across major Indian regions today",
-            ]
-        lines = [f"INDIA NEWS — {timestamp}", "", "INTRO: Here are the latest verified Indian headlines at this hour."]
-        lines.extend(f"{index}. {headline.rstrip('.')} ." for index, headline in enumerate(clean, start=1))
-        lines.extend(["", "OUTRO: That’s the latest update. We’ll bring you more verified Indian news in the next bulletin.", "Read steadily; do not add facts that are not in the supplied headlines."])
+        if not hindi_clean:
+            hindi_clean = list(_SIMPLE_HINDI_FALLBACK_HEADLINES)
+        lines = [f"ताज़ा समाचार ({timestamp}):", "", "इस वक्त की मुख्य ख़बरें सुनिए।"]
+        lines.extend(f"{index}. {headline}" for index, headline in enumerate(hindi_clean, start=1))
+        lines.extend(["", "ये थीं इस वक्त की मुख्य ख़बरें। अगले बुलेटिन में हम फिर नई ख़बरों के साथ मिलेंगे।"])
         return "\n".join(lines)
 
     @staticmethod
@@ -140,6 +207,68 @@ class NewsTool:
             return items
         except Exception:
             return []
+
+    @classmethod
+    async def _fetch_hindi_fallback_headlines(cls, limit: int = 3) -> list[str]:
+        """Fetch recent headlines directly from Hindi Google News RSS when LLM translation is offline."""
+        headers = {"User-Agent": "RadioPilotAI/1.0 (Indian news bulletin reader)"}
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+            raw_items = await cls._fetch_single_feed(client, HINDI_RSS_FEED, headers)
+        hindi_items: list[str] = []
+        for item in raw_items:
+            cleaned = cls._clean_hindi_line(item)
+            if _is_hindi_text(cleaned) and not any(_is_similar_headline(cleaned, prev) for prev in hindi_items):
+                hindi_items.append(cleaned)
+            if len(hindi_items) >= limit:
+                break
+        return hindi_items
+
+    @classmethod
+    async def to_simple_hindi_bullets(cls, items: list[str]) -> list[str]:
+        """Convert news headlines into clear, simple everyday Hindi suitable for live radio."""
+        raw_items = [str(item).strip() for item in items if str(item).strip()]
+        if not raw_items:
+            return []
+
+        from agents.llm_gateway import LLMGateway
+
+        numbered_input = "\n".join(f"{idx}. {item}" for idx, item in enumerate(raw_items, start=1))
+        reply, model = await LLMGateway().complete_chat(
+            _SIMPLE_HINDI_NEWS_PROMPT,
+            [{"role": "user", "content": f"इन ख़बरों को सरल और आसान हिंदी में लिखें:\n{numbered_input}"}],
+        )
+
+        converted: list[str] = []
+        if not model.startswith("deterministic"):
+            parsed = _strip_json_and_list_prefix(reply)
+            for candidate in parsed:
+                cleaned = cls._clean_hindi_line(candidate)
+                if _is_hindi_text(cleaned):
+                    converted.append(cleaned)
+
+        if len(converted) >= len(raw_items):
+            return converted[: len(raw_items)]
+
+        # Fill any missing slots with already-Hindi inputs, live Hindi RSS fallback, or clean simple-Hindi defaults
+        if len(converted) < len(raw_items):
+            for idx in range(len(converted), len(raw_items)):
+                orig = raw_items[idx]
+                if _is_hindi_text(orig):
+                    converted.append(cls._clean_hindi_line(orig))
+
+        if len(converted) < len(raw_items):
+            rss_hindi = await cls._fetch_hindi_fallback_headlines(limit=len(raw_items) - len(converted))
+            for h_item in rss_hindi:
+                if len(converted) < len(raw_items):
+                    converted.append(h_item)
+
+        for fallback_line in _SIMPLE_HINDI_FALLBACK_HEADLINES:
+            if len(converted) >= len(raw_items):
+                break
+            if fallback_line not in converted:
+                converted.append(fallback_line)
+
+        return converted[: len(raw_items)]
 
     @classmethod
     async def fetch_rss_headlines(
@@ -193,15 +322,23 @@ class NewsTool:
 
     @classmethod
     async def automatic_bulletin(cls, duration_seconds: int = 60, mix: list[str] | None = None) -> dict:
-        """Prepare a short factual pan-India bulletin with non-repeating headlines."""
+        """Prepare a short factual pan-India bulletin with non-repeating headlines in simple Hindi."""
         categories = mix or ["headlines", "weather", "station"]
-        headlines = await cls.fetch_rss_headlines(limit=3)
-        bullets = headlines[:3]
+        raw_headlines = await cls.fetch_rss_headlines(limit=3)
+        headlines = await cls.to_simple_hindi_bullets(raw_headlines) if raw_headlines else []
+        bullets = list(headlines[:3])
         if "weather" in categories:
-            bullets.append("Weather update across India: check local forecast and travel advisories before heading out.")
+            bullets.append(_SIMPLE_HINDI_WEATHER_BULLET)
         if "station" in categories:
-            bullets.append("Stay tuned for music and the next verified Indian news update on RadioPilot AI.")
+            bullets.append(_SIMPLE_HINDI_STATION_BULLET)
         bullets = bullets[: max(2, min(5, duration_seconds // 12))]
         if not headlines:
-            bullets = ["No verified Indian headlines are available right now.", *bullets]
-        return {"prepared_at": datetime.now().isoformat(), "duration_seconds": max(30, min(120, duration_seconds)), "mix": categories, "bullets": bullets, "script": "\n".join(f"• {bullet}" for bullet in bullets)}
+            bullets = [_SIMPLE_HINDI_NO_HEADLINES_BULLET, *bullets]
+        return {
+            "prepared_at": datetime.now().isoformat(),
+            "duration_seconds": max(30, min(120, duration_seconds)),
+            "language": "hi",
+            "mix": categories,
+            "bullets": bullets,
+            "script": "\n".join(f"{idx}. {bullet}" for idx, bullet in enumerate(bullets, start=1)),
+        }
