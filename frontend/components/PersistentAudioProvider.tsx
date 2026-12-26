@@ -12,6 +12,7 @@ import {
   type RefObject,
 } from "react";
 import { useLiveAudioSync, usePrefetchedAudioUrl, type SyncedStationState } from "./useLiveAudioSync";
+import { useMediaSession } from "./useMediaSession";
 import { RADIOPILOT_VIEW_EVENT, type RadioPilotView } from "./SiteFooter";
 import {
   DEFAULT_CROSSFADE_SECONDS,
@@ -23,6 +24,8 @@ import {
 } from "./audioCrossfade";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
+const WS_URL =
+  process.env.NEXT_PUBLIC_WS_URL ?? `${API.replace(/^http/, "ws").replace(/\/$/, "")}/ws/state`;
 
 export type PersistentStationState = NonNullable<SyncedStationState> & {
   mode?: string;
@@ -326,17 +329,94 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
     window.addEventListener("station-state-update", handleStateUpdate);
     window.addEventListener("station-refresh", handleRefreshEvent);
 
+    // Single shared WebSocket for instant station, request, engagement, and library updates
+    let cancelled = false;
+    let socket: WebSocket | null = null;
+    let reconnectTimer: number | undefined;
+    let hasConnectedOnce = false;
+
+    const connectSocket = () => {
+      if (cancelled || typeof WebSocket === "undefined") return;
+      try {
+        socket = new WebSocket(WS_URL);
+      } catch {
+        reconnectTimer = window.setTimeout(connectSocket, 2500);
+        return;
+      }
+
+      socket.onopen = () => {
+        if (cancelled) return;
+        if (hasConnectedOnce) {
+          window.dispatchEvent(new Event("requests-refresh"));
+          window.dispatchEvent(new Event("engagement-refresh"));
+          window.dispatchEvent(new Event("station-refresh"));
+        }
+        hasConnectedOnce = true;
+      };
+
+      socket.onmessage = (event) => {
+        if (cancelled) return;
+        try {
+          const payload = JSON.parse(String(event.data)) as Record<string, unknown>;
+          if (!payload || typeof payload !== "object") return;
+          if (payload.type === "requests_updated") {
+            window.dispatchEvent(new CustomEvent("requests-refresh", { detail: payload }));
+            return;
+          }
+          if (payload.type === "engagement_updated") {
+            window.dispatchEvent(new CustomEvent("engagement-refresh", { detail: payload }));
+            return;
+          }
+          if (payload.type === "library_updated") {
+            window.dispatchEvent(new CustomEvent("library-refresh", { detail: payload }));
+            return;
+          }
+          if (typeof payload.status === "string" && payload.playback_revision !== undefined) {
+            const next = payload as unknown as PersistentStationState;
+            pushStation(next);
+            window.dispatchEvent(new CustomEvent("station-state-update", { detail: next }));
+          }
+        } catch {
+          // Ignore malformed payloads
+        }
+      };
+
+      socket.onclose = () => {
+        if (cancelled) return;
+        reconnectTimer = window.setTimeout(connectSocket, 2500);
+      };
+
+      socket.onerror = () => {
+        try {
+          socket?.close();
+        } catch {
+          // Ignore close error
+        }
+      };
+    };
+
+    connectSocket();
+
     let timer: number | undefined;
     if (pathname !== "/") {
       void refreshStationAndRole();
-      timer = window.setInterval(() => void refreshStationAndRole(), 2000);
+      timer = window.setInterval(() => void refreshStationAndRole(), 10000);
     }
 
     return () => {
+      cancelled = true;
       window.removeEventListener("station-state-update", handleStateUpdate);
       window.removeEventListener("station-refresh", handleRefreshEvent);
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+      }
       if (timer !== undefined) {
         window.clearInterval(timer);
+      }
+      try {
+        socket?.close();
+      } catch {
+        // Ignore cleanup failure
       }
     };
   }, [pathname, pushStation, refreshStationAndRole, token]);
@@ -884,6 +964,90 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
       setIsPlaying(false);
     }
   }, [getDeckEl, syncPlayerToLivePosition]);
+
+  const sendStationCommand = useCallback(
+    async (command: "play" | "pause" | "resume" | "stop" | "skip" | "previous") => {
+      const activeToken = tokenRef.current;
+      if (!activeToken || !isOperatorRef.current) return;
+      try {
+        const res = await fetch(`${API}/station/${command}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        if (res.ok) {
+          const nextState = (await res.json().catch(() => null)) as PersistentStationState | null;
+          if (nextState) {
+            pushStation(nextState);
+            window.dispatchEvent(new CustomEvent("station-state-update", { detail: nextState }));
+            return;
+          }
+        }
+        await refreshStationAndRole();
+        window.dispatchEvent(new Event("station-refresh"));
+      } catch {
+        // Non-blocking fallback refresh
+      }
+    },
+    [pushStation, refreshStationAndRole]
+  );
+
+  const handleMediaSessionPlay = useCallback(() => {
+    const player = getDeckEl(activeDeckRef.current);
+    if (isOperatorRef.current) {
+      const status = stationRef.current?.status;
+      if (status === "paused") {
+        void sendStationCommand("resume");
+      } else if (status !== "playing") {
+        void sendStationCommand("play");
+      } else if (player && player.paused) {
+        void player.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
+      }
+      return;
+    }
+    if (player && player.paused) {
+      setPausedByListener(false);
+      if (stationRef.current?.status === "playing") {
+        syncPlayerToLivePosition(true);
+      }
+      void player.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
+    }
+  }, [getDeckEl, sendStationCommand, syncPlayerToLivePosition]);
+
+  const handleMediaSessionPause = useCallback(() => {
+    if (isOperatorRef.current) {
+      void sendStationCommand("pause");
+      return;
+    }
+    const player = getDeckEl(activeDeckRef.current);
+    setPausedByListener(true);
+    player?.pause();
+    setIsPlaying(false);
+  }, [getDeckEl, sendStationCommand]);
+
+  const handleMediaSessionStop = useCallback(() => {
+    if (isOperatorRef.current) {
+      void sendStationCommand("stop");
+      return;
+    }
+    const player = getDeckEl(activeDeckRef.current);
+    setPausedByListener(true);
+    player?.pause();
+    setIsPlaying(false);
+  }, [getDeckEl, sendStationCommand]);
+
+  useMediaSession({
+    audioRef,
+    station,
+    hasActiveUrl: Boolean(activeUrl),
+    isPlaying,
+    playbackRate,
+    isOperator,
+    onPlay: handleMediaSessionPlay,
+    onPause: handleMediaSessionPause,
+    onStop: handleMediaSessionStop,
+    onNext: () => void sendStationCommand("skip"),
+    onPrevious: () => void sendStationCommand("previous"),
+  });
 
   return (
     <PersistentAudioContext.Provider

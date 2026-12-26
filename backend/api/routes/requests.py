@@ -15,6 +15,7 @@ from schemas.radio import (
 )
 from services.radio import RadioService
 from services.request_automation import RequestAutomationService
+from websocket.manager import manager
 
 router = APIRouter(prefix="/requests", tags=["listener requests"])
 
@@ -38,7 +39,9 @@ async def update_request_approval_settings(
     service = RequestAutomationService(session)
     current = await service.get_settings()
     merged = current.model_copy(update=payload.model_dump(exclude_none=True))
-    return await service.update_settings(merged, user.email)
+    updated = await service.update_settings(merged, user.email)
+    await manager.broadcast({"type": "requests_updated", "action": "settings"})
+    return updated
 
 
 @router.get("/my", response_model=list[ListenerRequestOut])
@@ -149,6 +152,13 @@ async def resolve_listener_request(
         admin_user.email,
         {"request_id": row.id, "status": row.status},
     )
+    await manager.broadcast({
+        "type": "requests_updated",
+        "action": "resolved",
+        "request_id": updated.id,
+        "user_id": updated.user_id,
+        "status": updated.status,
+    })
     return (await RequestAutomationService(session).enrich_request_outputs([updated]))[0]
 
 
@@ -164,3 +174,9 @@ async def delete_listener_request(
     if not row:
         raise HTTPException(status_code=404, detail="Listener request not found")
     await repository.delete_listener_request(row)
+    await manager.broadcast({
+        "type": "requests_updated",
+        "action": "deleted",
+        "request_id": request_id,
+        "user_id": row.user_id,
+    })

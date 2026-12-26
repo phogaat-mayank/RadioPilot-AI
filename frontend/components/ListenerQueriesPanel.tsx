@@ -112,8 +112,15 @@ export default function ListenerQueriesPanel({ token, songs, onResolved, onPendi
 
   useEffect(() => {
     void loadRequests(filter);
-    const timer = window.setInterval(() => void loadRequests(filter), 3000);
-    const handleRefresh = () => void loadRequests(filter);
+    // Primary updates arrive instantly over WebSocket; slow interval is a safety fallback
+    const timer = window.setInterval(() => void loadRequests(filter), 30000);
+    const handleRefresh = (event: Event) => {
+      const detail = (event as CustomEvent<{ action?: string } | undefined>)?.detail;
+      if (detail?.action === "settings") {
+        void loadApprovalSettings();
+      }
+      void loadRequests(filter);
+    };
     window.addEventListener("station-refresh", handleRefresh);
     window.addEventListener("requests-refresh", handleRefresh);
     return () => {

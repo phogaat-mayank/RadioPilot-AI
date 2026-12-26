@@ -40,6 +40,7 @@ import {
   type RadioPilotView,
 } from "../components/SiteFooter";
 import { usePersistentAudio } from "../components/PersistentAudioProvider";
+import SongArtwork from "../components/SongArtwork";
 import StationClock from "../components/StationClock";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
@@ -859,31 +860,39 @@ export default function Home() {
             {/* Title Section (Liquid Track Bloom Transition on Song Switch) */}
             <div
               key={station?.current_song?.id ? `${station.current_song.id}-${station.playback_revision}` : "idle"}
-              className="mt-8 liquid-track-switch"
+              className="mt-8 flex items-center gap-4 liquid-track-switch"
             >
-              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Now Playing</p>
-              <h2 className="mt-1 text-2xl md:text-3xl font-extrabold text-white tracking-tight">{title}</h2>
-              {station?.current_song && (() => {
-                const activeStats = station.engagement?.[station.current_song.id];
-                if (!activeStats || (!activeStats.likes && !activeStats.fires && !activeStats.upvotes)) {
-                  return null;
-                }
-                return (
-                  <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-                    <span className="inline-flex items-center gap-1 rounded-full border border-[#00CEC8]/35 bg-[#00CEC8]/15 px-2.5 py-0.5 font-semibold text-[#00CEC8]">
-                      <ThumbsUp size={12} /> {activeStats.likes} Likes
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-full border border-[#FF9C5F]/40 bg-[#FF9C5F]/15 px-2.5 py-0.5 font-semibold text-[#FF9C5F]">
-                      <Flame size={12} /> {activeStats.fires} Fire
-                    </span>
-                    {activeStats.upvotes > 0 && (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 font-semibold text-slate-200">
-                        <ArrowBigUp size={13} /> {activeStats.upvotes} Upvotes
+              <SongArtwork
+                songId={station?.current_song?.id}
+                title={station?.current_song?.title}
+                size="lg"
+                className="ring-1 ring-[#00CEC8]/25"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Now Playing</p>
+                <h2 className="mt-1 text-2xl md:text-3xl font-extrabold text-white tracking-tight break-words">{title}</h2>
+                {station?.current_song && (() => {
+                  const activeStats = station.engagement?.[station.current_song.id];
+                  if (!activeStats || (!activeStats.likes && !activeStats.fires && !activeStats.upvotes)) {
+                    return null;
+                  }
+                  return (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#00CEC8]/35 bg-[#00CEC8]/15 px-2.5 py-0.5 font-semibold text-[#00CEC8]">
+                        <ThumbsUp size={12} /> {activeStats.likes} Likes
                       </span>
-                    )}
-                  </div>
-                );
-              })()}
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#FF9C5F]/40 bg-[#FF9C5F]/15 px-2.5 py-0.5 font-semibold text-[#FF9C5F]">
+                        <Flame size={12} /> {activeStats.fires} Fire
+                      </span>
+                      {activeStats.upvotes > 0 && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 font-semibold text-slate-200">
+                          <ArrowBigUp size={13} /> {activeStats.upvotes} Upvotes
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
             </div>
 
             {/* Tri-color Progress Bar (Harmonized 4-Color Palette: #00CEC8, #FF9C5F, #FCEFC3) */}

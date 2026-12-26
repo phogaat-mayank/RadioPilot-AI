@@ -97,12 +97,14 @@ async def toggle_reaction(
 ) -> ReactionToggleOut:
     """Toggle Like, Fire, or Upvote for the current or upcoming song."""
     try:
-        return await RadioService(session).toggle_reaction(
+        result = await RadioService(session).toggle_reaction(
             user_id=user.id,
             actor=user.email,
             song_id=payload.song_id,
             kind=payload.kind,
         )
+        await manager.broadcast({"type": "engagement_updated", "song_id": payload.song_id})
+        return result
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 

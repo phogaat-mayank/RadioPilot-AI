@@ -12,6 +12,12 @@ from api.deps import STUDIO_ROLES, SessionDep, StudioDep, UserDep
 from core.config import settings
 from repositories.radio import RadioRepository
 from schemas.radio import BatchUploadOut, CatalogSongOut, SongCreate, SongOut
+from services.artwork import (
+    cache_song_artwork,
+    clear_all_cached_artwork,
+    delete_cached_artwork,
+    get_or_extract_artwork,
+)
 from services.radio import RadioService
 from websocket.manager import manager
 
@@ -426,6 +432,10 @@ async def _persist_uploaded_song(
     except Exception:
         destination.unlink(missing_ok=True)
         raise
+    try:
+        cache_song_artwork(song.id, destination)
+    except OSError:
+        pass
     await RadioService(session).log("library", f"Uploaded {song.title}", user.email, {"song_id": song.id})
     return song
 
@@ -501,6 +511,26 @@ async def upload_songs(session: SessionDep, user: StudioDep, files: list[UploadF
     )
 
 
+@router.get("/songs/{song_id}/artwork")
+async def get_song_artwork(song_id: int, session: SessionDep) -> FileResponse:
+    """Serve cached embedded album cover art for a song (used by UI cards and lock-screen MediaSession)."""
+    song = await RadioRepository(session).get_song(song_id)
+    if not song:
+        raise HTTPException(status_code=404, detail="Song not found")
+    audio_path = Path(song.file_path).resolve()
+    if not audio_path.is_file() or settings.media_path not in audio_path.parents:
+        raise HTTPException(status_code=404, detail="Audio file is unavailable")
+    result = get_or_extract_artwork(song_id, audio_path)
+    if not result:
+        raise HTTPException(status_code=404, detail="No embedded artwork found")
+    artwork_path, media_type = result
+    return FileResponse(
+        artwork_path,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
 @router.get("/songs/{song_id}/stream")
 async def stream_song(song_id: int, session: SessionDep, user: UserDep) -> FileResponse:
     """Stream one authorized local audio asset; listeners may stream only the live on-air track."""
@@ -527,6 +557,7 @@ async def delete_all_songs(session: SessionDep, user: StudioDep) -> dict[str, in
         if path.is_file() and settings.media_path in path.resolve().parents:
             path.unlink(missing_ok=True)
     count = await repository.delete_all_songs()
+    clear_all_cached_artwork()
     await RadioService(session).clear_queue(actor=user.email)
     await RadioService(session).log("library", f"Deleted all {count} songs", user.email, {"count": count})
     await manager.broadcast({"type": "library_updated", "action": "cleared"})
@@ -542,6 +573,7 @@ async def delete_song(song_id: int, session: SessionDep, user: StudioDep) -> Non
         raise HTTPException(status_code=404, detail="Song not found")
     path = Path(song.file_path)
     await repository.delete_song(song)
+    delete_cached_artwork(song_id)
     if path.is_file() and settings.media_path in path.resolve().parents:
         path.unlink(missing_ok=True)
     await RadioService(session).log("library", f"Deleted {song.title}", user.email, {"song_id": song_id})

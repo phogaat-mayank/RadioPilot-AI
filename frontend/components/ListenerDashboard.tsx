@@ -8,6 +8,7 @@ import AudioVisualizer from "./AudioVisualizer";
 import GlassAudioPlayer from "./GlassAudioPlayer";
 import { ListenerRequestItem } from "./ListenerQueriesPanel";
 import { usePersistentAudio } from "./PersistentAudioProvider";
+import SongArtwork from "./SongArtwork";
 import StationClock from "./StationClock";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
@@ -118,7 +119,8 @@ export default function ListenerDashboard({ token, user, onOpenAccount, onSignOu
 
   useEffect(() => {
     void loadListenerData();
-    const timer = window.setInterval(() => void loadListenerData(), 1500);
+    // Primary updates arrive instantly over WebSocket; 15s interval is a safety fallback
+    const timer = window.setInterval(() => void loadListenerData(), 15000);
     const onRefresh = () => void loadListenerData();
     const onStateUpdate = (event: Event) => {
       const next = (event as CustomEvent<Station>).detail;
@@ -129,11 +131,13 @@ export default function ListenerDashboard({ token, user, onOpenAccount, onSignOu
       }
     };
     window.addEventListener("requests-refresh", onRefresh);
+    window.addEventListener("engagement-refresh", onRefresh);
     window.addEventListener("station-refresh", onRefresh);
     window.addEventListener("station-state-update", onStateUpdate);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("requests-refresh", onRefresh);
+      window.removeEventListener("engagement-refresh", onRefresh);
       window.removeEventListener("station-refresh", onRefresh);
       window.removeEventListener("station-state-update", onStateUpdate);
     };
@@ -303,9 +307,17 @@ export default function ListenerDashboard({ token, user, onOpenAccount, onSignOu
                 </span>
               </div>
 
-              <div className="mt-6">
-                <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Now Playing on Air</p>
-                <h2 className="mt-1 text-2xl font-extrabold text-white tracking-tight">{title}</h2>
+              <div className="mt-6 flex items-center gap-4">
+                <SongArtwork
+                  songId={station?.current_song?.id}
+                  title={station?.current_song?.title}
+                  size="lg"
+                  className="ring-1 ring-[#00CEC8]/25"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Now Playing on Air</p>
+                  <h2 className="mt-1 text-2xl font-extrabold text-white tracking-tight break-words">{title}</h2>
+                </div>
               </div>
 
               <div className="mt-4 space-y-2">
@@ -444,6 +456,7 @@ export default function ListenerDashboard({ token, user, onOpenAccount, onSignOu
                             <span className="w-5 shrink-0 text-center font-mono font-bold text-[#00CEC8]">
                               {idx + 1}
                             </span>
+                            <SongArtwork songId={song.id} title={song.title} size="sm" />
                             <div className="min-w-0">
                               <div className="flex items-center gap-2 min-w-0">
                                 <p className="truncate font-medium text-slate-200">{song.title}</p>

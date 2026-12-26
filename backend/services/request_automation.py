@@ -17,6 +17,7 @@ from services.radio import RadioService
 from tools.music_discovery_tool import MusicDiscoveryTool
 from tools.nova_tools import _collapse_alnum, clean_search_term, detect_direct_station_intent, find_matching_songs
 from tools.youtube_tool import YouTubeTool
+from websocket.manager import manager
 
 AUTO_APPROVAL_NAMESPACE = "station_settings"
 AUTO_APPROVAL_KEY = "request_approval"
@@ -546,6 +547,13 @@ class RequestAutomationService:
                 missing_from_library=missing_from_library,
                 requested_hint=search_hint,
             )
+            await manager.broadcast({
+                "type": "requests_updated",
+                "action": "created",
+                "request_id": approved_row.id,
+                "user_id": user.id,
+                "status": approved_row.status,
+            })
             return approved_row, meta
 
         log_prefix = "NOVA query" if source == "nova_chat" else "Listener query"
@@ -558,4 +566,11 @@ class RequestAutomationService:
             )
         )
         await self.session.commit()
+        await manager.broadcast({
+            "type": "requests_updated",
+            "action": "created",
+            "request_id": row.id,
+            "user_id": user.id,
+            "status": row.status,
+        })
         return row, meta

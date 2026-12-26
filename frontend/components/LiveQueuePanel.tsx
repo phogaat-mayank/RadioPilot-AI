@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { ArrowBigUp, ChevronDown, ChevronUp, Flame, GripVertical, ListMusic, ThumbsUp, Trash2, X } from "lucide-react";
+import SongArtwork from "./SongArtwork";
 
 export type QueueSongItem = {
   id: number;
@@ -180,6 +181,8 @@ export default function LiveQueuePanel({
                 <span className="w-5 shrink-0 text-center font-mono font-bold text-[#00CEC8]">
                   {i + 1}
                 </span>
+
+                <SongArtwork songId={song.id} title={song.title} size="sm" />
 
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 min-w-0">
