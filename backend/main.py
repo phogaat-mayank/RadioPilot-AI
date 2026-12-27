@@ -29,12 +29,16 @@ async def lifespan(_: FastAPI):
     await bootstrap_station()
     station_scheduler.start()
     from autopilot.runtime import autopilot_runtime
+    from services.radio import RadioService
     async with SessionLocal() as session:
+        await RadioService(session).restore_playback_state()
         station = await RadioRepository(session).get_state()
         if station.mode is StationMode.AUTOPILOT:
             await autopilot_runtime.start()
     logger.info("RadioPilot AI started", extra={"environment": settings.environment})
     yield
+    async with SessionLocal() as session:
+        await RadioService(session).persist_playback_state()
     station_scheduler.shutdown()
     await autopilot_runtime.shutdown()
     await close_database()

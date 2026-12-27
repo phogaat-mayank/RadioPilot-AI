@@ -2,12 +2,26 @@
 
 import { RefObject, useCallback, useEffect, useRef, useState } from "react";
 
+export type ActiveAdState = {
+  id: number;
+  name: string;
+  duration_seconds: number;
+  spot_index: number;
+  total_spots: number;
+  break_revision: number;
+  elapsed_seconds?: number;
+  remaining_seconds?: number;
+};
+
 export type SyncedStationState = {
   status: string;
   current_song: { id: number; duration_seconds: number; title?: string; artist?: string } | null;
   current_position_seconds: number;
   playback_revision: number;
   news_broadcasting?: boolean;
+  ad_broadcasting?: boolean;
+  pending_ad_break?: boolean;
+  current_ad?: ActiveAdState | null;
 } | null;
 
 type StreamPrefetchOptions = {

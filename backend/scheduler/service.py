@@ -63,6 +63,17 @@ class StationScheduler:
                 misfire_grace_time=600,
             )
             logger.info("Registered scheduled news bulletin job", extra={"schedule_id": schedule_id, "run_at": timestamp.isoformat()})
+        elif clean_type == "advertisement":
+            self._scheduler.add_job(
+                _run_ad_break,
+                "date",
+                run_date=timestamp,
+                args=[schedule_id, metadata or {}],
+                id=job_id,
+                replace_existing=True,
+                misfire_grace_time=600,
+            )
+            logger.info("Registered scheduled ad break job", extra={"schedule_id": schedule_id, "run_at": timestamp.isoformat()})
 
     def register_playlist(self, schedule_id: int, playlist_id: int, run_at: datetime) -> None:
         """Compatibility wrapper for legacy callers."""
@@ -127,6 +138,18 @@ async def _run_news(schedule_id: int, metadata: dict[str, Any]) -> None:
             logger.exception("Scheduled news execution failed", extra={"schedule_id": schedule_id})
 
 
+async def _run_ad_break(schedule_id: int, metadata: dict[str, Any]) -> None:
+    """Execute a scheduled non-consecutive advertisement break via RadioService."""
+    from database.session import SessionLocal
+    from services.radio import RadioService
+    async with SessionLocal() as session:
+        try:
+            service = RadioService(session)
+            await service.trigger_scheduled_ad_break(schedule_id, metadata, actor="scheduler_ads")
+        except Exception:
+            logger.exception("Scheduled ad break execution failed", extra={"schedule_id": schedule_id})
+
+
 async def _resume_after_news(duration_seconds: int, schedule_id: int | None = None) -> None:
     """Safety-net timer to resume queue playback if browser TTS completion event does not arrive."""
     global _RESUME_TASK
@@ -143,6 +166,36 @@ async def _resume_after_news(duration_seconds: int, schedule_id: int | None = No
 
 _RESUME_TASK: asyncio.Task[None] | None = None
 _UNDUCK_TASK: asyncio.Task[None] | None = None
+_AD_RESUME_TASK: asyncio.Task[None] | None = None
+
+
+async def _advance_after_ad(duration_seconds: float, break_revision: int) -> None:
+    """Safety-net timer advancing ad spots or resuming music if browser onEnded event is missed."""
+    global _AD_RESUME_TASK
+    try:
+        await asyncio.sleep(max(2.0, float(duration_seconds)))
+    except asyncio.CancelledError:
+        return
+    _AD_RESUME_TASK = None
+    from database.session import SessionLocal
+    from services.radio import RadioService
+    async with SessionLocal() as session:
+        await RadioService(session).complete_ad_spot(break_revision=break_revision, actor="scheduler_ad_fallback")
+
+
+def schedule_ad_resume(duration_seconds: float, break_revision: int) -> None:
+    """Start a bounded safety-net timer for an active on-air ad spot."""
+    global _AD_RESUME_TASK
+    cancel_ad_resume()
+    _AD_RESUME_TASK = asyncio.create_task(_advance_after_ad(duration_seconds, break_revision))
+
+
+def cancel_ad_resume() -> None:
+    """Cancel the safety-net ad timer when the ad spot completes normally."""
+    global _AD_RESUME_TASK
+    if _AD_RESUME_TASK and not _AD_RESUME_TASK.done():
+        _AD_RESUME_TASK.cancel()
+    _AD_RESUME_TASK = None
 
 
 def schedule_news_resume(duration_seconds: int, schedule_id: int | None = None) -> None:

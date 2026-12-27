@@ -3,7 +3,7 @@
 export const DEFAULT_CROSSFADE_SECONDS = 3.0;
 export const MIN_CROSSFADE_SECONDS = 2.0;
 export const MAX_CROSSFADE_SECONDS = 3.0;
-export const DEFAULT_DUCK_PERCENT = 25;
+export const DEFAULT_DUCK_PERCENT = 15;
 
 /** Clamp crossfade duration: 0 disables, otherwise keeps within 2.0-3.0 seconds. */
 export function clampCrossfadeSeconds(seconds?: number): number {
@@ -16,13 +16,13 @@ export function clampCrossfadeSeconds(seconds?: number): number {
 
 /**
  * Compute target linear audio volume (0..1) when NOVA speaks over music.
- * Normal playback levels reduce cleanly to 20-30% (default 25%), while very quiet
+ * Normal playback levels reduce cleanly to 15% (range 15-30%), while very quiet
  * sliders scale proportionally so volume never jumps upward during ducking.
  */
 export function computeDuckedVolume(baseLinear: number, duckPercent = DEFAULT_DUCK_PERCENT): number {
   const safeBase = Math.max(0, Math.min(1, baseLinear));
   if (safeBase <= 0) return 0;
-  const clampedDuckRatio = Math.max(0.2, Math.min(0.3, duckPercent / 100));
+  const clampedDuckRatio = Math.max(0.15, Math.min(0.3, duckPercent / 100));
   if (safeBase >= clampedDuckRatio) {
     return clampedDuckRatio;
   }

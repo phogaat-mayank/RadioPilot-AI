@@ -209,7 +209,7 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
 
   const setSpeechDucking = useCallback((active: boolean, duckPercent = DEFAULT_DUCK_PERCENT) => {
     if (active) {
-      setSpeechDuckPercent(Math.max(20, Math.min(30, Math.round(duckPercent))));
+      setSpeechDuckPercent(Math.max(15, Math.min(30, Math.round(duckPercent))));
       setSpeechDuckCount((prev) => prev + 1);
     } else {
       setSpeechDuckCount((prev) => Math.max(0, prev - 1));
@@ -371,6 +371,10 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
             window.dispatchEvent(new CustomEvent("library-refresh", { detail: payload }));
             return;
           }
+          if (payload.type === "ads_updated") {
+            window.dispatchEvent(new CustomEvent("ads-refresh", { detail: payload }));
+            return;
+          }
           if (typeof payload.status === "string" && payload.playback_revision !== undefined) {
             const next = payload as unknown as PersistentStationState;
             pushStation(next);
@@ -421,15 +425,79 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
     };
   }, [pathname, pushStation, refreshStationAndRole, token]);
 
-  const nextAudioUrl = usePrefetchedAudioUrl({
+  const songAudioUrl = usePrefetchedAudioUrl({
     apiBase: API,
     token,
-    enabled: Boolean(token && userRole),
+    enabled: Boolean(token && userRole && !station?.ad_broadcasting),
     currentSongId: station?.current_song?.id,
     playbackRevision: station?.playback_revision,
     nextSongId: station?.queue?.[0]?.id,
     onError: setAudioError,
   });
+
+  // Stream the active on-air ad spot through the exact same persistent audio decks
+  const [adAudioUrl, setAdAudioUrl] = useState<string | null>(null);
+  const activeAdId = station?.ad_broadcasting ? (station.current_ad?.id ?? null) : null;
+  const activeAdBreakRev = station?.ad_broadcasting ? (station.current_ad?.break_revision ?? null) : null;
+
+  useEffect(() => {
+    if (!token || !userRole || !activeAdId) {
+      setAdAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    let createdUrl: string | null = null;
+
+    void fetch(`${API}/ads/${activeAdId}/on-air`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error("Could not load live ad break audio");
+        return res.blob();
+      })
+      .then((blob) => {
+        if (!active) return;
+        createdUrl = URL.createObjectURL(blob);
+        setAdAudioUrl((prev) => {
+          if (prev && prev !== createdUrl) URL.revokeObjectURL(prev);
+          return createdUrl;
+        });
+      })
+      .catch((err) => {
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) return;
+        setAudioError(err instanceof Error ? err.message : "Live ad stream unavailable");
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [activeAdBreakRev, activeAdId, token, userRole]);
+
+  const nextAudioUrl = activeAdId ? adAudioUrl : songAudioUrl;
+
+  const syncStation: PersistentStationState | null =
+    station?.ad_broadcasting && station.current_ad
+      ? {
+          ...station,
+          current_song: {
+            id: station.current_ad.id,
+            duration_seconds: station.current_ad.duration_seconds,
+            title: station.current_ad.name,
+            artist: "Sponsor Ad Break",
+          },
+          current_position_seconds: station.current_ad.elapsed_seconds ?? 0,
+        }
+      : station;
 
   const activeUrl = deckUrls[activeDeck];
   const activeDeckElement = getDeckEl(activeDeck);
@@ -447,7 +515,7 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
   const crossfadeSeconds = clampCrossfadeSeconds(station?.crossfade_seconds ?? DEFAULT_CROSSFADE_SECONDS);
   const effectiveDuckPercent =
     station?.ducked && typeof station?.duck_volume === "number"
-      ? Math.max(20, Math.min(30, Math.round(station.duck_volume)))
+      ? Math.max(15, Math.min(30, Math.round(station.duck_volume)))
       : speechDuckPercent;
   const isDucked = speechDuckCount > 0 || Boolean(station?.ducked);
 
@@ -466,7 +534,7 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
   const { syncPlayerToLivePosition } = useLiveAudioSync({
     audioRef,
     audioUrl: activeUrl,
-    station,
+    station: syncStation,
     volume: effectiveVolume,
     skipVolumeSync,
     manageVolumeExternally: true,
@@ -501,7 +569,7 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
     }
   }, [activeDeck, effectiveVolume, getDesiredPlayerGain, getDeckEl]);
 
-  // Smoothly ramp background music down to 20-30% when NOVA speaks, and ramp back up on completion
+  // Smoothly ramp background music down (default 15%) when NOVA speaks, and ramp back up on completion
   const prevDuckedStateRef = useRef<boolean>(false);
   useEffect(() => {
     const player = getDeckEl(activeDeck);
@@ -568,6 +636,7 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
     const shouldCrossfade =
       Boolean(currUrl && currUrl !== nextAudioUrl && currEl && !currEl.paused && !currEl.ended) &&
       !stationRef.current?.news_broadcasting &&
+      !stationRef.current?.ad_broadcasting &&
       !pausedByListener &&
       cfSec > 0;
 
@@ -824,6 +893,7 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
         !st ||
         st.status !== "playing" ||
         st.news_broadcasting ||
+        st.ad_broadcasting ||
         !(st.queue && st.queue.length > 0) ||
         cfSec <= 0 ||
         !currentUrl ||
@@ -876,7 +946,7 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
 
   const handleTrackEnded = useCallback(async () => {
     const player = getDeckEl(activeDeckRef.current);
-    if (isLoopingRef.current && player) {
+    if (isLoopingRef.current && !stationRef.current?.ad_broadcasting && player) {
       player.currentTime = 0;
       void player.play();
       return;
@@ -886,13 +956,18 @@ export default function PersistentAudioProvider({ children }: { children: ReactN
 
     if (isOperatorRef.current) {
       try {
-        const res = await fetch(`${API}/station/track-ended`, {
+        const currentAd = stationRef.current?.ad_broadcasting ? stationRef.current.current_ad : null;
+        const endpoint = currentAd ? `${API}/ads/break/completed` : `${API}/station/track-ended`;
+        const body = currentAd
+          ? { break_revision: currentAd.break_revision }
+          : { playback_revision: stationRef.current?.playback_revision };
+        const res = await fetch(endpoint, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${activeToken}`,
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ playback_revision: stationRef.current?.playback_revision }),
+          body: JSON.stringify(body),
         });
         if (res.ok) {
           const nextState = (await res.json().catch(() => null)) as PersistentStationState | null;

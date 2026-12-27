@@ -581,8 +581,24 @@ NOVA_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_weather",
+            "description": "Fetch live current weather (temperature, feels-like, humidity, wind, rain chance, condition) for any city using Open-Meteo.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {
+                        "type": "string",
+                        "description": "City name (optional, defaults to the station's configured city)."
+                    }
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "deliver_announcement",
-            "description": "Deliver a short live RJ introduction, weather update, or time announcement over background music while automatically ducking music volume to 20-30% instead of stopping playback.",
+            "description": "Deliver a short live RJ introduction, weather update, or time announcement over background music while automatically ducking music volume to 15% (configurable 15-30%) instead of stopping playback.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -597,8 +613,8 @@ NOVA_TOOLS: list[dict[str, Any]] = [
                     },
                     "duck_percent": {
                         "type": "integer",
-                        "description": "Background music volume percentage during speech (20 to 30, default 25)",
-                        "default": 25
+                        "description": "Background music volume percentage during speech (15 to 30, default 15)",
+                        "default": 15
                     }
                 },
                 "required": ["announcement_type", "spoken_text"]
@@ -1211,6 +1227,14 @@ async def execute_nova_tool(
             script = ScriptTool.compose(topic)
             return {"status": "success", "topic": topic, "script": script}
 
+        elif name in {"get_weather", "weather"}:
+            from tools.weather_tool import WeatherTool
+            city = str(args.get("city") or "").strip() or None
+            data = await WeatherTool.fetch(city)
+            if not data:
+                return {"status": "unavailable", "message": f"Live weather is currently unavailable for {city or 'the station city'}."}
+            return {"status": "success", "weather": data, "message": data["summary_en"]}
+
         elif name in {"deliver_announcement", "announce_on_air"}:
             kind = str(args.get("announcement_type") or "announcement").strip()
             if kind not in {"rj_intro", "weather", "time", "announcement"}:
@@ -1221,10 +1245,11 @@ async def execute_nova_tool(
                     now_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%I:%M %p").lstrip("0")
                     spoken_text = f"RadioPilot AI पर अभी वक्त हुआ है {now_ist}, बने रहिए अच्छे संगीत के साथ।"
                 elif kind == "weather":
-                    spoken_text = "मौसम अपडेट: आज देश के ज़्यादातर हिस्सों में मौसम साफ और सामान्य रहने की उम्मीद है।"
+                    from tools.weather_tool import WeatherTool
+                    spoken_text = await WeatherTool.hindi_bullet()
                 else:
                     spoken_text = ScriptTool.compose("short station intro")
-            duck_percent = max(20, min(30, int(args.get("duck_percent", 25) or 25)))
+            duck_percent = max(15, min(30, int(args.get("duck_percent", 15) or 15)))
             announcement = await radio_service.start_announcement(
                 spoken_text,
                 kind=kind,

@@ -1,7 +1,7 @@
 """Versioned API route aggregation."""
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from api.routes import ai, auth, library, playlists, requests, schedules, station
+from api.routes import ads, ai, auth, library, playlists, requests, schedules, station
 from database.session import SessionLocal
 from services.radio import RadioService
 from websocket.manager import manager
@@ -14,6 +14,7 @@ api_router.include_router(schedules.router)
 api_router.include_router(station.router)
 api_router.include_router(ai.router)
 api_router.include_router(requests.router)
+api_router.include_router(ads.router)
 
 
 @api_router.websocket("/ws/state")

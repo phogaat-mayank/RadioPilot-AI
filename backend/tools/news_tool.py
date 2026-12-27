@@ -328,7 +328,8 @@ class NewsTool:
         headlines = await cls.to_simple_hindi_bullets(raw_headlines) if raw_headlines else []
         bullets = list(headlines[:3])
         if "weather" in categories:
-            bullets.append(_SIMPLE_HINDI_WEATHER_BULLET)
+            from tools.weather_tool import WeatherTool
+            bullets.append(await WeatherTool.hindi_bullet())
         if "station" in categories:
             bullets.append(_SIMPLE_HINDI_STATION_BULLET)
         bullets = bullets[: max(2, min(5, duration_seconds // 12))]

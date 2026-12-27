@@ -2,6 +2,7 @@
 
 import { ChangeEvent, FormEvent, useEffect, useState } from "react";
 import { CalendarClock, FolderOpen, ListPlus, Music2, Trash2, Upload, X } from "lucide-react";
+import AdsManagerPanel from "./AdsManagerPanel";
 import GlassSelect from "./GlassSelect";
 import GlassDateTimePicker from "./GlassDateTimePicker";
 
@@ -22,8 +23,8 @@ type Props = {
   token: string;
   songs: Song[];
   refresh: () => Promise<void>;
-  activeTab?: "library" | "playlists" | "scheduler" | "logs";
-  onTabChange?: (tab: "library" | "playlists" | "scheduler" | "logs") => void;
+  activeTab?: "library" | "playlists" | "scheduler" | "ads" | "logs";
+  onTabChange?: (tab: "library" | "playlists" | "scheduler" | "ads" | "logs") => void;
 };
 
 function formatApiError(detail: unknown): string {
@@ -63,9 +64,9 @@ async function api(path: string, token: string, init: RequestInit = {}) {
 }
 
 export default function OperationsWorkspace({ token, songs, refresh, activeTab, onTabChange }: Props) {
-  const [internalTab, setInternalTab] = useState<"library" | "playlists" | "scheduler" | "logs">("library");
+  const [internalTab, setInternalTab] = useState<"library" | "playlists" | "scheduler" | "ads" | "logs">("library");
   const tab = activeTab ?? internalTab;
-  const setTab = (newTab: "library" | "playlists" | "scheduler" | "logs") => {
+  const setTab = (newTab: "library" | "playlists" | "scheduler" | "ads" | "logs") => {
     setInternalTab(newTab);
     onTabChange?.(newTab);
   };
@@ -80,7 +81,7 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
   const [openedPlaylist, setOpenedPlaylist] = useState<PlaylistDetail | null>(null);
   const [scheduleName, setScheduleName] = useState("");
   const [scheduleTime, setScheduleTime] = useState("");
-  const [scheduleType, setScheduleType] = useState<"playlist" | "news">("playlist");
+  const [scheduleType, setScheduleType] = useState<"playlist" | "news" | "advertisement">("playlist");
 
   const load = async () => {
     try {
@@ -206,16 +207,33 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name: scheduleName || (scheduleType === "news" ? "News Bulletin" : "Scheduled playlist"),
+          name:
+            scheduleName ||
+            (scheduleType === "news"
+              ? "News Bulletin"
+              : scheduleType === "advertisement"
+              ? "Smart Ad Break"
+              : "Scheduled playlist"),
           event_type: scheduleType,
           playlist_id: scheduleType === "playlist" ? Number(selectedPlaylist) : null,
           run_at: scheduledDt.toISOString(),
           enabled: true,
-          metadata_json: scheduleType === "news" ? { mix: ["headlines", "weather", "station"] } : {},
+          metadata_json:
+            scheduleType === "news"
+              ? { mix: ["headlines", "weather", "station"] }
+              : scheduleType === "advertisement"
+              ? { max_spots: 2, max_back_to_back: 1 }
+              : {},
         }),
       });
       const localFormatted = scheduledDt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-      setNotice(scheduleType === "news" ? `News Bulletin scheduled for ${localFormatted}.` : `Playlist scheduled for ${localFormatted}.`);
+      setNotice(
+        scheduleType === "news"
+          ? `News Bulletin scheduled for ${localFormatted}.`
+          : scheduleType === "advertisement"
+          ? `Smart Ad Break scheduled for ${localFormatted}.`
+          : `Playlist scheduled for ${localFormatted}.`
+      );
       setScheduleName("");
       setScheduleTime("");
       await load();
@@ -247,7 +265,7 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
     }
   };
 
-  const tabs = [{ id: "library", label: "Library" }, { id: "playlists", label: "Playlists" }, { id: "scheduler", label: "Scheduler" }, { id: "logs", label: "AI Logs" }] as const;
+  const tabs = [{ id: "library", label: "Library" }, { id: "playlists", label: "Playlists" }, { id: "scheduler", label: "Scheduler" }, { id: "ads", label: "Ads" }, { id: "logs", label: "AI Logs" }] as const;
 
   // Filter only upcoming broadcasts (active and not yet passed)
   const nowMs = Date.now();
@@ -417,18 +435,25 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
     {tab === "scheduler" && <div className="mt-5 space-y-4">
       <div className="flex items-center gap-2"><CalendarClock size={18} className="text-[#FF9C5F]"/><h2 className="font-bold text-white">Autopilot schedule</h2></div>
       <form onSubmit={createSchedule} className="space-y-3">
-        <GlassSelect<"playlist" | "news">
+        <GlassSelect<"playlist" | "news" | "advertisement">
           value={scheduleType}
           onChange={val => setScheduleType(val)}
           options={[
             { value: "playlist", label: "Playlist" },
             { value: "news", label: "News Bulletin" },
+            { value: "advertisement", label: "Smart Ad Break" },
           ]}
         />
         <input
           value={scheduleName}
           onChange={(e) => setScheduleName(e.target.value)}
-          placeholder={scheduleType === "news" ? "News bulletin name" : "Show or event name"}
+          placeholder={
+            scheduleType === "news"
+              ? "News bulletin name"
+              : scheduleType === "advertisement"
+              ? "Ad break name"
+              : "Show or event name"
+          }
           className="glass-input w-full px-4 py-2.5 text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none liquid-shimmer"
         />
         <GlassDateTimePicker
@@ -448,7 +473,7 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
           />
         )}
         <button className="rounded-xl bg-[#00CEC8] hover:bg-[#00b5af] px-4 py-2.5 text-sm font-bold text-[#032023] shadow-md shadow-[#00CEC8]/25 transition">
-          Schedule {scheduleType === "news" ? "News Bulletin" : "playlist"}
+          Schedule {scheduleType === "news" ? "News Bulletin" : scheduleType === "advertisement" ? "Ad Break" : "playlist"}
         </button>
       </form>
       <p className="muted text-xs">News Bulletin mixes verified headlines with weather and station updates automatically.</p>
@@ -488,8 +513,8 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className={schedule.event_type === "news" ? "badge-coral text-[10px]" : "badge-turquoise text-[10px]"}>
-                    {schedule.event_type === "news" ? "NEWS" : "PLAYLIST"}
+                  <span className={schedule.event_type === "news" ? "badge-coral text-[10px]" : schedule.event_type === "advertisement" ? "badge-cream text-[10px]" : "badge-turquoise text-[10px]"}>
+                    {schedule.event_type === "news" ? "NEWS" : schedule.event_type === "advertisement" ? "AD BREAK" : "PLAYLIST"}
                   </span>
                   <button
                     onClick={() => void deleteSchedule(schedule)}
@@ -508,6 +533,17 @@ export default function OperationsWorkspace({ token, songs, refresh, activeTab, 
         )}
       </div>
     </div>}
+    {tab === "ads" && (
+      <AdsManagerPanel
+        token={token}
+        onNotice={(msg) => setNotice(msg)}
+        onScheduled={async () => {
+          await load();
+          setTab("scheduler");
+          window.dispatchEvent(new Event("station-refresh"));
+        }}
+      />
+    )}
     {tab === "logs" && <div className="mt-5 space-y-2"><h2 className="font-bold text-white">Recent AI tasks</h2>{history.length ? history.slice(0, 8).map(item => <div key={item.id} className="glass-subcard flex items-center justify-between p-2.5 text-xs"><span className="font-semibold text-[#00CEC8]">{item.agent}</span><span className="text-slate-300">{item.task_type}</span><span className="badge-turquoise text-[10px]">{item.status}</span></div>) : <p className="muted text-sm">No AI tasks recorded yet.</p>}</div>}
   </section>;
 }

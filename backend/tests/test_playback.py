@@ -355,7 +355,7 @@ async def test_queue_prevents_duplicates_promotes_front_and_avoids_back_to_back(
 
 @pytest.mark.asyncio
 async def test_controller_crossfade_and_announcement_ducking() -> None:
-    """PlaybackController supports 2-3s track crossfades and ducks volume to 20-30% during NOVA announcements without stopping."""
+    """PlaybackController supports 2-3s track crossfades and ducks volume to 15% (range 15-30%) during NOVA announcements without stopping."""
     from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
     from models.entities import Base, Song
     from playback.controller import PlaybackController, playback_controller
@@ -398,7 +398,7 @@ async def test_controller_crossfade_and_announcement_ducking() -> None:
     assert st["crossfade_active"] is True
     assert st["current_song"] is not None and st["current_song"].id == 2
 
-    # Service-level NOVA short RJ intro / weather / time announcement ducks music to 25% without pausing playback
+    # Service-level NOVA short RJ intro / weather / time announcement ducks music to 15% without pausing playback
     await playback_controller.clear_queue()
     await playback_controller.stop()
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
@@ -416,7 +416,7 @@ async def test_controller_crossfade_and_announcement_ducking() -> None:
         payload = await service.start_announcement(
             "Abhi waqt hua hai 8 baje, sunte rahiye RadioPilot AI.",
             kind="time",
-            duck_percent=25,
+            duck_percent=15,
             actor="nova_rj",
         )
         assert payload["kind"] == "time"
@@ -425,7 +425,7 @@ async def test_controller_crossfade_and_announcement_ducking() -> None:
         assert mid.status == "playing"
         assert mid.volume == 80
         assert mid.ducked is True
-        assert mid.duck_volume is not None and 20 <= mid.duck_volume <= 30
+        assert mid.duck_volume == 15
 
         active_ann = await playback_controller.active_announcement_state()
         assert active_ann is not None and active_ann["kind"] == "time"
@@ -436,6 +436,100 @@ async def test_controller_crossfade_and_announcement_ducking() -> None:
         assert restored.ducked is False
         assert restored.duck_volume is None
         assert await playback_controller.active_announcement_state() is None
+
+    await playback_controller.clear_queue()
+    await playback_controller.stop()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_playback_queue_persistence_across_restart() -> None:
+    """Queue order, current track, position, history, and audio settings persist and restore cleanly."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from models.entities import Base, Song, StationMode
+    from playback.controller import NullAudioEngine, PlaybackController, playback_controller
+    from repositories.radio import RadioRepository
+    from services.radio import RadioService
+
+    # Unit check on PlaybackController export/restore
+    src = PlaybackController(NullAudioEngine())
+    s1 = Song(id=1, title="One", artist="A", file_path="/tmp/1.mp3", duration_seconds=120)
+    s2 = Song(id=2, title="Two", artist="B", file_path="/tmp/2.mp3", duration_seconds=150)
+    s3 = Song(id=3, title="Three", artist="C", file_path="/tmp/3.mp3", duration_seconds=180)
+    await src.queue_many([s1, s2, s3])
+    await src.set_volume(65)
+    await src.set_crossfade(2.5)
+    await src.play(s1)
+    await src.skip()  # current=s2, history=[s1], queue=[s3]
+    await src.set_ducking(True, duck_percent=25, duration_seconds=30)
+
+    snapshot = await src.export_snapshot()
+    assert snapshot["current_song_id"] == 2
+    assert snapshot["queue_song_ids"] == [3]
+    assert snapshot["history_song_ids"] == [1]
+    assert snapshot["crossfade_seconds"] == 2.5
+
+    dst_manual = PlaybackController(NullAudioEngine())
+    await dst_manual.restore_snapshot(
+        current_song=s2,
+        queue_songs=[s3, s2],  # duplicate of current should be dropped
+        history_songs=[s1],
+        status="playing",
+        position_seconds=42.5,
+        volume=65,
+        crossfade_seconds=2.5,
+        playback_revision=snapshot["playback_revision"],
+        resume_playing=False,
+    )
+    manual_state = await dst_manual.state()
+    assert manual_state["status"] == "paused"
+    assert manual_state["ducked"] is False
+    assert manual_state["current_song"].id == 2
+    assert [s.id for s in manual_state["queue"]] == [3]
+    assert manual_state["current_position_seconds"] == pytest.approx(42.5, abs=0.5)
+    assert manual_state["volume"] == 65
+    assert manual_state["crossfade_seconds"] == 2.5
+
+    # End-to-end check via RadioService + SQLite DB including deleted song filtering & AUTOPILOT resume
+    await playback_controller.clear_queue()
+    await playback_controller.stop()
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as session:
+        repo = RadioRepository(session)
+        a = await repo.add_song(Song(title="Alpha", artist="Art", file_path="/tmp/ra.mp3", duration_seconds=120))
+        b = await repo.add_song(Song(title="Beta", artist="Art", file_path="/tmp/rb.mp3", duration_seconds=130))
+        c = await repo.add_song(Song(title="Gamma", artist="Art", file_path="/tmp/rc.mp3", duration_seconds=140))
+
+        service = RadioService(session)
+        await service.set_volume(72, "tester")
+        await service.set_crossfade(3.0, "tester")
+        await service.enqueue_song(a.id, "tester")
+        await service.enqueue_song(b.id, "tester")
+        await service.enqueue_song(c.id, "tester")
+        await service.play(a.id, "tester")
+
+        # Delete song b from DB, wipe in-memory controller to simulate process restart, switch mode to AUTOPILOT
+        await repo.delete_song(b)
+        state_row = await repo.get_state()
+        state_row.mode = StationMode.AUTOPILOT
+        await session.commit()
+
+        await playback_controller.restore_snapshot(current_song=None, queue_songs=[], history_songs=[], status="stopped")
+        assert (await playback_controller.state())["current_song"] is None
+
+        restored = await service.restore_playback_state()
+        assert restored is True
+        after = await service.state()
+        assert after.status == "playing"
+        assert after.current_song is not None and after.current_song.id == a.id
+        assert [s.id for s in after.queue] == [c.id]  # deleted song b skipped cleanly
+        assert after.volume == 72
+        assert after.crossfade_seconds == 3.0
 
     await playback_controller.clear_queue()
     await playback_controller.stop()

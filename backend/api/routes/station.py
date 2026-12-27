@@ -149,7 +149,7 @@ async def crossfade(payload: CrossfadeConfig, session: SessionDep, user: StudioD
 
 @router.put("/duck", response_model=PlaybackState)
 async def duck_volume(payload: DuckingRequest, session: SessionDep, user: StudioDep) -> PlaybackState:
-    """Temporarily lower background music to 20-30% during live announcements without stopping playback."""
+    """Temporarily lower background music (default 15%, range 15-30%) during live announcements without stopping playback."""
     return await RadioService(session).set_music_ducking(
         payload.enabled,
         duck_percent=payload.duck_percent,

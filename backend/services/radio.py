@@ -9,8 +9,9 @@ from zoneinfo import ZoneInfo
 import logging
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models.entities import AuditLog, PlaybackHistory, Playlist, Schedule, Song, StationMode
+from models.entities import AIMemory, AuditLog, PlaybackHistory, Playlist, Schedule, Song, StationMode
 from playback.controller import playback_controller
+from repositories.ai import AIRepository
 from repositories.radio import RadioRepository
 from schemas.radio import (
     EngagementKind,
@@ -28,6 +29,8 @@ from websocket.manager import manager
 
 logger = logging.getLogger(__name__)
 _NEWS_WATCHERS: dict[int, asyncio.Task[None]] = {}
+PLAYBACK_STATE_NAMESPACE = "playback"
+PLAYBACK_STATE_KEY = "live_state"
 
 
 class RadioService:
@@ -44,9 +47,17 @@ class RadioService:
         if pending_news_id is not None:
             await self.broadcast_pending_news(pending_news_id, actor="scheduler_news")
         elif advanced:
-            current = (await playback_controller.state())["current_song"]
-            self.session.add(PlaybackHistory(song_id=current.id if current else None, action="auto_advance", performed_by="station_clock"))
-            await self.session.commit()
+            st_now = await playback_controller.state()
+            if st_now.get("ad_broadcasting") and st_now.get("current_ad"):
+                from scheduler.service import schedule_ad_resume
+                cur_ad = st_now["current_ad"]
+                schedule_ad_resume(max(5.0, float(cur_ad.get("duration_seconds") or 20.0) + 4.0), int(cur_ad["break_revision"]))
+                await self.persist_playback_state()
+            else:
+                current = st_now["current_song"]
+                self.session.add(PlaybackHistory(song_id=current.id if current else None, action="auto_advance", performed_by="station_clock"))
+                await self.session.commit()
+                await self.persist_playback_state()
         controller_state = await playback_controller.state()
         system = await self.repository.get_state()
 
@@ -63,9 +74,76 @@ class RadioService:
 
         return PlaybackState(mode=system.mode.value, engagement=engagement_map, **controller_state)
 
+    async def persist_playback_state(self) -> None:
+        """Persist the live queue, current track, position, and settings to durable storage."""
+        try:
+            snapshot = await playback_controller.export_snapshot()
+            await AIRepository(self.session).upsert_memory(
+                PLAYBACK_STATE_NAMESPACE,
+                PLAYBACK_STATE_KEY,
+                snapshot,
+            )
+        except Exception as exc:
+            logger.warning("Could not persist live playback state: %s", exc)
+
+    async def restore_playback_state(self) -> bool:
+        """Restore the last persisted live queue and playback state after a restart."""
+        from sqlalchemy import select
+
+        try:
+            row = await self.session.scalar(
+                select(AIMemory).where(
+                    AIMemory.namespace == PLAYBACK_STATE_NAMESPACE,
+                    AIMemory.memory_key == PLAYBACK_STATE_KEY,
+                )
+            )
+            if not row or not isinstance(row.value_json, dict):
+                return False
+            data = row.value_json
+            songs = await self.repository.list_songs()
+            song_by_id = {song.id: song for song in songs}
+
+            current_id = data.get("current_song_id")
+            current_song = song_by_id.get(int(current_id)) if isinstance(current_id, int) else None
+
+            raw_queue = data.get("queue_song_ids") or []
+            queue_songs = [song_by_id[int(sid)] for sid in raw_queue if isinstance(sid, int) and int(sid) in song_by_id]
+
+            raw_history = data.get("history_song_ids") or []
+            history_songs = [song_by_id[int(sid)] for sid in raw_history if isinstance(sid, int) and int(sid) in song_by_id]
+
+            system = await self.repository.get_state()
+            saved_status = str(data.get("status") or "stopped").lower()
+            saved_position = float(data.get("position_seconds") or 0.0)
+            saved_crossfade = data.get("crossfade_seconds")
+            saved_revision = int(data.get("playback_revision") or 0)
+
+            await playback_controller.restore_snapshot(
+                current_song=current_song,
+                queue_songs=queue_songs,
+                history_songs=history_songs,
+                status=saved_status,
+                position_seconds=saved_position,
+                volume=system.volume,
+                crossfade_seconds=float(saved_crossfade) if isinstance(saved_crossfade, (int, float)) else None,
+                playback_revision=saved_revision,
+                resume_playing=(system.mode == StationMode.AUTOPILOT),
+            )
+            logger.info(
+                "Restored live playback state: status=%s current_song_id=%s queued=%d",
+                saved_status,
+                current_song.id if current_song else None,
+                len(queue_songs),
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Could not restore live playback state: %s", exc)
+            return False
+
     async def emit_state(self) -> PlaybackState:
-        """Broadcast the latest state after a successful station change."""
+        """Broadcast the latest state after a successful station change and persist queue snapshot."""
         state = await self.state()
+        await self.persist_playback_state()
         await manager.broadcast(state.model_dump(mode="json"))
         return state
 
@@ -305,11 +383,11 @@ class RadioService:
         self,
         enabled: bool,
         *,
-        duck_percent: int = 25,
+        duck_percent: int = 15,
         duration_seconds: float | None = None,
         actor: str = "nova_voice",
     ) -> PlaybackState:
-        """Reduce background music volume to 20-30% during short NOVA voiceovers without stopping music."""
+        """Reduce background music volume (default 15%, range 15-30%) during short NOVA voiceovers without stopping music."""
         await playback_controller.set_ducking(
             enabled,
             duck_percent=duck_percent,
@@ -329,17 +407,17 @@ class RadioService:
         *,
         kind: str = "announcement",
         duration_seconds: int | None = None,
-        duck_percent: int = 25,
+        duck_percent: int = 15,
         actor: str = "nova_rj",
     ) -> dict[str, object]:
-        """Deliver a short RJ intro, weather update, or time announcement while ducking music to 20-30%."""
+        """Deliver a short RJ intro, weather update, or time announcement while ducking music (default 15%, range 15-30%)."""
         from scheduler.service import schedule_announcement_unduck
         import uuid
 
         clean_text = text.strip()
         if not clean_text:
             raise ValueError("Announcement text cannot be empty")
-        clamped_duck = max(20, min(30, int(duck_percent)))
+        clamped_duck = max(15, min(30, int(duck_percent)))
         if duration_seconds is None:
             effective_duration = max(5, min(45, int(round(len(clean_text) / 11.5)) + 3))
         else:
@@ -399,6 +477,134 @@ class RadioService:
                 )
                 await self.session.commit()
                 await self.log("playback", "Playback automatically resumed for AUTOPILOT mode", actor)
+        return await self.emit_state()
+
+    async def trigger_scheduled_ad_break(
+        self,
+        schedule_id: int,
+        metadata: dict | None = None,
+        *,
+        actor: str = "scheduler_ads",
+    ) -> list[dict]:
+        """Plan and air a non-consecutive ad break right after the current track finishes (or immediately if idle)."""
+        from sqlalchemy import select
+        from models.entities import Advertisement, Notification
+        from scheduler.service import schedule_ad_resume
+        from tools.ad_tool import AdvertisementTool
+
+        meta = metadata or {}
+        max_spots = max(1, min(5, int(meta.get("max_spots", 2) or 2)))
+        max_back_to_back = max(1, min(3, int(meta.get("max_back_to_back", 1) or 1)))
+        requested_ids = {int(x) for x in (meta.get("ad_ids") or []) if isinstance(x, int)}
+
+        rows = (await self.session.scalars(select(Advertisement).where(Advertisement.active.is_(True)).order_by(Advertisement.id.asc()))).all()
+        if requested_ids:
+            rows = [ad for ad in rows if ad.id in requested_ids]
+
+        by_id = {ad.id: ad for ad in rows}
+        candidates = [
+            {"id": ad.id, "name": ad.name, "active": ad.active, "duration_seconds": ad.duration_seconds, "priority": 10}
+            for ad in rows
+        ]
+        chosen = AdvertisementTool.placement(candidates, max_spots=max_spots, max_back_to_back=max_back_to_back)
+        spot_payloads = [
+            {
+                "id": by_id[item["id"]].id,
+                "name": by_id[item["id"]].name,
+                "duration_seconds": by_id[item["id"]].duration_seconds,
+                "file_path": by_id[item["id"]].file_path,
+            }
+            for item in chosen
+            if item["id"] in by_id
+        ]
+        spot_names = [s["name"] for s in spot_payloads]
+
+        schedule = await self.repository.get_schedule(schedule_id)
+        if schedule:
+            schedule.enabled = False
+
+        if spot_payloads:
+            started_now, active_ad = await playback_controller.queue_or_start_ad_break(
+                spot_payloads,
+                immediate=bool(meta.get("immediate", False)),
+            )
+            if started_now and active_ad:
+                schedule_ad_resume(max(5.0, float(active_ad.get("duration_seconds") or 20.0) + 4.0), int(active_ad["break_revision"]))
+                summary = f"Airing ad break #{schedule_id}: {', '.join(spot_names)}"
+            else:
+                summary = f"Ad break #{schedule_id} queued after current track: {', '.join(spot_names)}"
+            self.session.add(Notification(severity="info", message=summary))
+        else:
+            summary = f"Scheduled ad break #{schedule_id} skipped: no active advertisements"
+            self.session.add(Notification(severity="warning", message=summary))
+
+        await self.session.commit()
+        await self.log("ads", summary, actor, {"schedule_id": schedule_id, "spots": chosen, "max_back_to_back": max_back_to_back})
+        await manager.broadcast({"type": "ads_updated", "action": "break_triggered", "schedule_id": schedule_id})
+        await self.emit_state()
+        return chosen
+
+    async def start_ad_break_now(
+        self,
+        *,
+        max_spots: int = 2,
+        max_back_to_back: int = 1,
+        ad_ids: list[int] | None = None,
+        actor: str = "operator",
+    ) -> PlaybackState:
+        """Immediately air a planned non-consecutive ad break on live broadcast and resume music queue afterwards."""
+        from sqlalchemy import select
+        from models.entities import Advertisement
+        from scheduler.service import schedule_ad_resume
+        from tools.ad_tool import AdvertisementTool
+
+        rows = (await self.session.scalars(select(Advertisement).where(Advertisement.active.is_(True)).order_by(Advertisement.id.asc()))).all()
+        if ad_ids:
+            wanted = set(ad_ids)
+            rows = [ad for ad in rows if ad.id in wanted]
+        if not rows:
+            raise ValueError("No active advertisements available to air.")
+
+        by_id = {ad.id: ad for ad in rows}
+        candidates = [
+            {"id": ad.id, "name": ad.name, "active": ad.active, "duration_seconds": ad.duration_seconds, "priority": 10}
+            for ad in rows
+        ]
+        chosen = AdvertisementTool.placement(candidates, max_spots=max_spots, max_back_to_back=max_back_to_back)
+        spot_payloads = [
+            {
+                "id": by_id[item["id"]].id,
+                "name": by_id[item["id"]].name,
+                "duration_seconds": by_id[item["id"]].duration_seconds,
+                "file_path": by_id[item["id"]].file_path,
+            }
+            for item in chosen
+            if item["id"] in by_id
+        ]
+        started_now, active_ad = await playback_controller.queue_or_start_ad_break(spot_payloads, immediate=True)
+        if not started_now or not active_ad:
+            raise ValueError("Could not start ad break.")
+        schedule_ad_resume(max(5.0, float(active_ad.get("duration_seconds") or 20.0) + 4.0), int(active_ad["break_revision"]))
+        await self.log("ads", f"Started live ad break: {', '.join(s['name'] for s in spot_payloads)}", actor, {"spots": [s["id"] for s in spot_payloads]})
+        await manager.broadcast({"type": "ads_updated", "action": "break_started"})
+        return await self.emit_state()
+
+    async def complete_ad_spot(
+        self,
+        break_revision: int | None = None,
+        *,
+        actor: str = "ad_player",
+    ) -> PlaybackState:
+        """Advance to the next ad spot in the active break, or resume the music queue with zero dead air."""
+        from scheduler.service import cancel_ad_resume, schedule_ad_resume
+
+        next_ad, finished = await playback_controller.complete_ad_spot(break_revision=break_revision)
+        if next_ad is not None:
+            schedule_ad_resume(max(5.0, float(next_ad.get("duration_seconds") or 20.0) + 4.0), int(next_ad["break_revision"]))
+            await self.log("ads", f"Airing next ad spot: {next_ad['name']}", actor, {"ad_id": next_ad["id"]})
+        elif finished:
+            cancel_ad_resume()
+            await self.log("ads", "Ad break finished; resumed music queue", actor)
         return await self.emit_state()
 
     async def schedule(self, payload: ScheduleCreate) -> Schedule:

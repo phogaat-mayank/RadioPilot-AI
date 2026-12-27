@@ -194,6 +194,18 @@ class SongEngagementStats(BaseModel):
     score: float = 0.0
 
 
+class ActiveAdOut(BaseModel):
+    """Currently airing advertisement spot metadata."""
+    id: int
+    name: str
+    duration_seconds: float
+    spot_index: int = 1
+    total_spots: int = 1
+    break_revision: int = 0
+    elapsed_seconds: float = 0.0
+    remaining_seconds: float = 0.0
+
+
 class PlaybackState(BaseModel):
     """Real-time playback state safe for client display."""
     status: str
@@ -207,6 +219,9 @@ class PlaybackState(BaseModel):
     current_position_seconds: float
     playback_revision: int = 0
     news_broadcasting: bool = False
+    ad_broadcasting: bool = False
+    pending_ad_break: bool = False
+    current_ad: Optional[ActiveAdOut] = None
     queue: list[SongOut]
     engagement: dict[int, SongEngagementStats] = Field(default_factory=dict)
     updated_at: datetime
@@ -220,7 +235,7 @@ class CrossfadeConfig(BaseModel):
 class DuckingRequest(BaseModel):
     """Manual or announcement ducking state update."""
     enabled: bool
-    duck_percent: int = Field(default=25, ge=20, le=30)
+    duck_percent: int = Field(default=15, ge=15, le=30)
     duration_seconds: Optional[float] = Field(default=None, ge=1.0, le=120.0)
 
 
@@ -228,7 +243,7 @@ class AnnouncementRequest(BaseModel):
     """On-air short spoken RJ announcement delivered over ducked background music."""
     text: str = Field(min_length=2, max_length=1200)
     kind: Literal["rj_intro", "weather", "time", "announcement"] = "announcement"
-    duck_percent: int = Field(default=25, ge=20, le=30)
+    duck_percent: int = Field(default=15, ge=15, le=30)
     duration_seconds: Optional[int] = Field(default=None, ge=3, le=90)
 
 
@@ -236,6 +251,37 @@ class ReactionToggleRequest(BaseModel):
     """Toggle payload for a Like, Fire, or Upvote engagement action."""
     song_id: int
     kind: EngagementKind
+
+
+class AdvertisementOut(BaseModel):
+    """Serialized advertiser audio campaign."""
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    name: str
+    duration_seconds: float
+    active: bool
+    created_at: Optional[datetime] = None
+
+
+class AdvertisementUpdate(BaseModel):
+    """Toggle campaign activation or rename an ad spot."""
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    active: Optional[bool] = None
+
+
+class AdBreakPlanRequest(BaseModel):
+    """Request parameters for Smart Auto-DJ ad-break rotation planning."""
+    max_spots: int = Field(default=2, ge=1, le=5)
+    max_back_to_back: int = Field(default=1, ge=1, le=3)
+    ad_ids: Optional[list[int]] = None
+
+
+class AdBreakPlanOut(BaseModel):
+    """Collision-free planned ad break summary."""
+    spots: list[AdvertisementOut] = []
+    total_duration_seconds: float = 0.0
+    max_back_to_back: int = 1
+    warnings: list[str] = []
 
 
 class RecommendedSongOut(BaseModel):

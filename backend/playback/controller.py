@@ -205,13 +205,20 @@ class PlaybackController:
         self._crossfade_until: datetime | None = None
         self._crossfading_from_id: int | None = None
         self._ducked = False
-        self._duck_target_percent = 25
+        self._duck_target_percent = 15
         self._duck_until: datetime | None = None
         self._active_announcement: dict | None = None
         self._pending_news_schedules: deque[int] = deque()
         self._news_broadcasting_until: datetime | None = None
         self._active_news_started_at: datetime | None = None
         self._active_news_payload: dict | None = None
+        self._pending_ad_breaks: deque[list[dict]] = deque()
+        self._active_ad_spots: deque[dict] = deque()
+        self._active_ad: dict | None = None
+        self._active_ad_total: int = 0
+        self._active_ad_index: int = 0
+        self._active_ad_started_at: datetime | None = None
+        self._active_ad_break_revision: int = 0
         self._lock = asyncio.Lock()
 
     async def queue(
@@ -461,6 +468,108 @@ class PlaybackController:
                 "remaining_seconds": round(remaining, 1),
             }
 
+    def _serialize_active_ad_unlocked(self, now: datetime) -> dict | None:
+        if self._active_ad is None:
+            return None
+        started = self._active_ad_started_at or now
+        dur = max(0.0, float(self._active_ad.get("duration_seconds", 0.0) or 0.0))
+        elapsed = max(0.0, (now - started).total_seconds())
+        remaining = max(0.0, dur - elapsed) if dur > 0 else 0.0
+        return {
+            "id": int(self._active_ad["id"]),
+            "name": str(self._active_ad["name"]),
+            "duration_seconds": dur,
+            "spot_index": self._active_ad_index,
+            "total_spots": self._active_ad_total,
+            "break_revision": self._active_ad_break_revision,
+            "elapsed_seconds": round(elapsed, 1),
+            "remaining_seconds": round(remaining, 1),
+        }
+
+    def _start_ad_spot_unlocked(self, spot: dict, now: datetime) -> dict:
+        self._crossfade_until = None
+        self._crossfading_from_id = None
+        self._news_broadcasting_until = None
+        self._active_news_started_at = None
+        self._active_news_payload = None
+        self._ducked = False
+        self._duck_until = None
+        self._active_announcement = None
+        self._active_ad = dict(spot)
+        self._active_ad_started_at = now
+        self._active_ad_break_revision += 1
+        self._status = "playing"
+        self._position_seconds = 0.0
+        self._started_at = None
+        self._playback_revision += 1
+        file_path = spot.get("file_path")
+        if file_path:
+            self._engine.play(str(file_path))
+        return self._serialize_active_ad_unlocked(now) or {}
+
+    def _clear_active_ad_unlocked(self) -> None:
+        self._active_ad = None
+        self._active_ad_spots.clear()
+        self._active_ad_total = 0
+        self._active_ad_index = 0
+        self._active_ad_started_at = None
+
+    async def queue_or_start_ad_break(
+        self,
+        spots: list[dict],
+        *,
+        immediate: bool = False,
+    ) -> tuple[bool, dict | None]:
+        """Queue an ad break behind the current song, or start it right away if idle/immediate."""
+        clean_spots = [dict(s) for s in spots if s and s.get("id") and s.get("file_path")]
+        if not clean_spots:
+            return False, None
+        async with self._lock:
+            now = datetime.now(timezone.utc)
+            if not immediate and (self._status == "playing" or self._active_ad is not None):
+                self._pending_ad_breaks.append(clean_spots)
+                return False, None
+            # Keep any current song ready in history so music queue continues smoothly after the break
+            if self._current and self._active_ad is None:
+                self._history.append(self._current)
+            self._active_ad_spots = deque(clean_spots[1:])
+            self._active_ad_total = len(clean_spots)
+            self._active_ad_index = 1
+            ad_info = self._start_ad_spot_unlocked(clean_spots[0], now)
+            return True, ad_info
+
+    async def complete_ad_spot(self, break_revision: int | None = None) -> tuple[dict | None, bool]:
+        """Advance to the next spot in the active ad break, or resume the music queue when done.
+
+        Returns (next_ad_info, break_finished).
+        """
+        async with self._lock:
+            if self._active_ad is None:
+                return None, False
+            if break_revision is not None and break_revision != self._active_ad_break_revision:
+                return None, False
+            now = datetime.now(timezone.utc)
+            if self._active_ad_spots:
+                next_spot = self._active_ad_spots.popleft()
+                self._active_ad_index += 1
+                return self._start_ad_spot_unlocked(next_spot, now), False
+            # All spots finished — clear ad state and immediately start next song in queue
+            self._clear_active_ad_unlocked()
+            if self._queue:
+                target = self._queue.popleft()
+                self._start_track_unlocked(target, now)
+            else:
+                self._engine.stop()
+                self._current, self._status = None, "stopped"
+                self._position_seconds, self._started_at = 0.0, None
+                self._playback_revision += 1
+            return None, True
+
+    async def is_ad_id_on_air(self, ad_id: int) -> bool:
+        """Return True strictly when the given ad ID is currently airing live."""
+        async with self._lock:
+            return self._active_ad is not None and int(self._active_ad.get("id", -1)) == int(ad_id)
+
     async def advance_or_trigger_pending_news(self, expected_revision: int | None = None) -> tuple[int | None, bool]:
         """Finish current track; hold queue and return pending news ID if due, else play next queued track.
 
@@ -469,6 +578,15 @@ class PlaybackController:
         async with self._lock:
             if expected_revision is not None and (expected_revision != self._playback_revision or self._status != "playing"):
                 return None, False
+            if self._pending_ad_breaks and self._active_ad is None:
+                if self._current:
+                    self._history.append(self._current)
+                spots = self._pending_ad_breaks.popleft()
+                self._active_ad_spots = deque(spots[1:])
+                self._active_ad_total = len(spots)
+                self._active_ad_index = 1
+                self._start_ad_spot_unlocked(spots[0], datetime.now(timezone.utc))
+                return None, True
             if self._pending_news_schedules:
                 if self._current:
                     self._history.append(self._current)
@@ -494,6 +612,7 @@ class PlaybackController:
             self._news_broadcasting_until = None
             self._active_news_started_at = None
             self._active_news_payload = None
+            self._clear_active_ad_unlocked()
             if self._current and self._current.id != target.id:
                 self._history.append(self._current)
             self._start_track_unlocked(target, datetime.now(timezone.utc))
@@ -529,6 +648,7 @@ class PlaybackController:
             self._ducked = False
             self._duck_until = None
             self._active_announcement = None
+            self._clear_active_ad_unlocked()
             self._engine.stop()
             self._position_seconds, self._status, self._started_at = 0.0, "stopped", None
 
@@ -553,6 +673,8 @@ class PlaybackController:
         advanced = False
         async with self._lock:
             now = datetime.now(timezone.utc)
+            if self._active_ad is not None:
+                return None, False
             while self._status == "playing" and self._current is not None and self._current.duration_seconds > 0:
                 elapsed = self._current_position_unlocked()
                 if elapsed < self._current.duration_seconds:
@@ -560,6 +682,14 @@ class PlaybackController:
                 overshoot = max(0.0, elapsed - self._current.duration_seconds)
                 self._history.append(self._current)
                 advanced = True
+
+                if self._pending_ad_breaks:
+                    spots = self._pending_ad_breaks.popleft()
+                    self._active_ad_spots = deque(spots[1:])
+                    self._active_ad_total = len(spots)
+                    self._active_ad_index = 1
+                    self._start_ad_spot_unlocked(spots[0], now)
+                    return None, True
 
                 if self._pending_news_schedules:
                     self._crossfade_until = None
@@ -617,16 +747,16 @@ class PlaybackController:
         self,
         enabled: bool,
         *,
-        duck_percent: int = 25,
+        duck_percent: int = 15,
         duration_seconds: float | None = None,
         announcement: dict | None = None,
     ) -> dict:
-        """Temporarily lower background music volume to 20-30% during live announcements without stopping playback."""
+        """Temporarily lower background music volume (default 15%, range 15-30%) during live announcements without stopping playback."""
         async with self._lock:
             now = datetime.now(timezone.utc)
             if enabled:
                 self._ducked = True
-                self._duck_target_percent = max(20, min(30, int(duck_percent)))
+                self._duck_target_percent = max(15, min(30, int(duck_percent)))
                 self._duck_until = now + timedelta(seconds=max(1.0, float(duration_seconds))) if duration_seconds else None
                 if announcement is not None:
                     self._active_announcement = {**announcement, "started_at": now.isoformat()}
@@ -664,6 +794,92 @@ class PlaybackController:
                 "remaining_seconds": round(remaining, 1),
             }
 
+    async def export_snapshot(self) -> dict:
+        """Export a JSON-serializable snapshot of live queue and playback state for restart recovery."""
+        async with self._lock:
+            return {
+                "current_song_id": self._current.id if self._current else None,
+                "queue_song_ids": [item.id for item in self._queue],
+                "history_song_ids": [item.id for item in list(self._history)[-50:]],
+                "status": self._status,
+                "position_seconds": round(self._current_position_unlocked(), 2),
+                "volume": self._volume,
+                "crossfade_seconds": self._crossfade_seconds,
+                "playback_revision": self._playback_revision,
+            }
+
+    async def restore_snapshot(
+        self,
+        *,
+        current_song: Song | SongSnapshot | None,
+        queue_songs: Iterable[Song | SongSnapshot],
+        history_songs: Iterable[Song | SongSnapshot] = (),
+        status: str = "stopped",
+        position_seconds: float = 0.0,
+        volume: int | None = None,
+        crossfade_seconds: float | None = None,
+        playback_revision: int = 0,
+        resume_playing: bool = False,
+    ) -> dict:
+        """Restore queue, active track, position, history, and audio settings after a process restart."""
+        current_snap = SongSnapshot.from_song(current_song)
+        exclude = {current_snap.id} if current_snap is not None else None
+        queue_snaps = _deduplicate_preserve_order(
+            (s for s in (SongSnapshot.from_song(item) for item in queue_songs) if s),
+            exclude_ids=exclude,
+        )
+        history_snaps = [s for s in (SongSnapshot.from_song(item) for item in history_songs) if s][-50:]
+
+        async with self._lock:
+            self._news_broadcasting_until = None
+            self._active_news_started_at = None
+            self._active_news_payload = None
+            self._crossfade_until = None
+            self._crossfading_from_id = None
+            self._ducked = False
+            self._duck_until = None
+            self._active_announcement = None
+            self._pending_news_schedules.clear()
+            self._pending_ad_breaks.clear()
+            self._clear_active_ad_unlocked()
+
+            self._current = current_snap
+            self._queue = deque(queue_snaps)
+            self._history = deque(history_snaps, maxlen=50)
+
+            if volume is not None:
+                self._volume = max(0, min(100, int(volume)))
+            if crossfade_seconds is not None:
+                val = float(crossfade_seconds)
+                self._crossfade_seconds = 0.0 if val <= 0 else max(2.0, min(3.0, val))
+
+            self._playback_revision = max(self._playback_revision, int(playback_revision or 0))
+            self._engine.set_volume(self._effective_engine_volume_unlocked())
+
+            pos = max(0.0, float(position_seconds or 0.0))
+            if self._current is not None and self._current.duration_seconds > 0:
+                pos = min(pos, self._current.duration_seconds)
+
+            if self._current is None:
+                self._status = "stopped"
+                self._position_seconds = 0.0
+                self._started_at = None
+            elif status == "playing" and resume_playing:
+                self._status = "playing"
+                self._position_seconds = pos
+                self._started_at = datetime.now(timezone.utc)
+                self._engine.play(self._current.file_path)
+            elif status in ("playing", "paused"):
+                self._status = "paused"
+                self._position_seconds = pos
+                self._started_at = None
+            else:
+                self._status = "stopped"
+                self._position_seconds = 0.0
+                self._started_at = None
+
+        return await self.state()
+
     async def state(self) -> dict:
         """Return a snapshot suitable for serialization."""
         async with self._lock:
@@ -691,12 +907,15 @@ class PlaybackController:
                 "current_position_seconds": round(self._current_position_unlocked(), 1),
                 "playback_revision": self._playback_revision,
                 "news_broadcasting": self._news_broadcasting_until is not None,
+                "ad_broadcasting": self._active_ad is not None,
+                "pending_ad_break": bool(self._pending_ad_breaks),
+                "current_ad": self._serialize_active_ad_unlocked(now),
                 "queue": list(self._queue),
                 "updated_at": now,
             }
 
     def _effective_engine_volume_unlocked(self) -> int:
-        """Compute current engine volume keeping user master volume intact while ducking to 20-30%."""
+        """Compute current engine volume keeping user master volume intact while ducking (default 15%, range 15-30%)."""
         if not self._ducked:
             return self._volume
         if self._volume <= 0:
@@ -716,6 +935,7 @@ class PlaybackController:
         self._news_broadcasting_until = None
         self._active_news_started_at = None
         self._active_news_payload = None
+        self._clear_active_ad_unlocked()
         should_crossfade = (
             self._status == "playing"
             and self._current is not None

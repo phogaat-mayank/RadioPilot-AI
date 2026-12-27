@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     litellm_model: str = ""
     litellm_api_key: str = ""
     youtube_api_key: str = ""
+    weather_city: str = "New Delhi"
     elevenlabs_api_key: str = ""
     elevenlabs_voice_id: str = ""
     elevenlabs_model_id: str = "eleven_flash_v2_5"

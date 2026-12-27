@@ -8,6 +8,8 @@ type MediaSessionStation = {
   mode?: string;
   current_song: { id: number; duration_seconds: number; title?: string; artist?: string } | null;
   news_broadcasting?: boolean;
+  ad_broadcasting?: boolean;
+  current_ad?: { id: number; name: string; spot_index: number; total_spots: number } | null;
 } | null;
 
 type UseMediaSessionOptions = {
@@ -77,6 +79,10 @@ export function useMediaSession({
   const songArtist = station?.current_song?.artist ?? "";
   const stationMode = station?.mode ?? "";
   const isNews = Boolean(station?.news_broadcasting);
+  const isAd = Boolean(station?.ad_broadcasting && station?.current_ad);
+  const adName = station?.current_ad?.name ?? "";
+  const adIndex = station?.current_ad?.spot_index ?? 1;
+  const adTotal = station?.current_ad?.total_spots ?? 1;
 
   // Sync lock-screen title, artist, album, and icon artwork
   useEffect(() => {
@@ -91,6 +97,16 @@ export function useMediaSession({
         title: "Hourly News Bulletin",
         artist: "NOVA · RadioPilot AI",
         album: "Live Hindi News",
+        artwork: fallbackArtwork,
+      });
+      return;
+    }
+
+    if (isAd) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: adName ? `Ad Break · ${adName}` : "Sponsor Ad Break",
+        artist: "RadioPilot AI",
+        album: `Spot ${adIndex} of ${adTotal}`,
         artwork: fallbackArtwork,
       });
       return;
@@ -129,7 +145,7 @@ export function useMediaSession({
     }
 
     navigator.mediaSession.metadata = null;
-  }, [isNews, songArtist, songId, songTitle, stationMode]);
+  }, [adIndex, adName, adTotal, isAd, isNews, songArtist, songId, songTitle, stationMode]);
 
   // Sync OS playback indicator (playing / paused / none)
   useEffect(() => {

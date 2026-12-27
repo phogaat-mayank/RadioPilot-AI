@@ -25,6 +25,18 @@ type Station = {
   current_position_seconds: number;
   playback_revision: number;
   news_broadcasting?: boolean;
+  ad_broadcasting?: boolean;
+  pending_ad_break?: boolean;
+  current_ad?: {
+    id: number;
+    name: string;
+    duration_seconds: number;
+    spot_index: number;
+    total_spots: number;
+    break_revision: number;
+    elapsed_seconds?: number;
+    remaining_seconds?: number;
+  } | null;
   queue: Song[];
   engagement?: Record<number, SongEngagementStats>;
 };
@@ -143,10 +155,12 @@ export default function ListenerDashboard({ token, user, onOpenAccount, onSignOu
     };
   }, [token]);
 
-  const title = useMemo(
-    () => (station?.current_song ? `${station.current_song.title} — ${station.current_song.artist}` : "No track on air"),
-    [station]
-  );
+  const title = useMemo(() => {
+    if (station?.ad_broadcasting && station.current_ad) {
+      return `${station.current_ad.name} — Sponsor Ad (${station.current_ad.spot_index}/${station.current_ad.total_spots})`;
+    }
+    return station?.current_song ? `${station.current_song.title} — ${station.current_song.artist}` : "No track on air";
+  }, [station]);
 
   const submitQuery = async (e: FormEvent) => {
     e.preventDefault();
@@ -299,8 +313,21 @@ export default function ListenerDashboard({ token, user, onOpenAccount, onSignOu
           <div className="min-w-0 space-y-5">
             <section id="listener-live-section" className="panel scroll-mt-6 p-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className={station?.status === "playing" ? "badge-vermilion pulse-live" : "badge-coral"}>
-                  ● {station?.status === "playing" ? "LIVE ON AIR" : (station?.status?.toUpperCase() ?? "STANDBY")}
+                <span
+                  className={
+                    station?.ad_broadcasting
+                      ? "badge-cream pulse-live"
+                      : station?.status === "playing"
+                      ? "badge-vermilion pulse-live"
+                      : "badge-coral"
+                  }
+                >
+                  ●{" "}
+                  {station?.ad_broadcasting && station.current_ad
+                    ? `AD BREAK (${station.current_ad.spot_index}/${station.current_ad.total_spots})`
+                    : station?.status === "playing"
+                    ? "LIVE ON AIR"
+                    : (station?.status?.toUpperCase() ?? "STANDBY")}
                 </span>
                 <span className="glass-capsule px-3 py-1 text-xs text-slate-300">
                   {station?.queue.length ?? 0} track(s) in Up Next queue
@@ -309,13 +336,15 @@ export default function ListenerDashboard({ token, user, onOpenAccount, onSignOu
 
               <div className="mt-6 flex items-center gap-4">
                 <SongArtwork
-                  songId={station?.current_song?.id}
-                  title={station?.current_song?.title}
+                  songId={station?.ad_broadcasting ? null : station?.current_song?.id}
+                  title={station?.ad_broadcasting ? station.current_ad?.name : station?.current_song?.title}
                   size="lg"
                   className="ring-1 ring-[#00CEC8]/25"
                 />
                 <div className="min-w-0 flex-1">
-                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Now Playing on Air</p>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    {station?.ad_broadcasting ? "Now Airing · Sponsor Break" : "Now Playing on Air"}
+                  </p>
                   <h2 className="mt-1 text-2xl font-extrabold text-white tracking-tight break-words">{title}</h2>
                 </div>
               </div>

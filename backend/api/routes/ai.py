@@ -272,7 +272,7 @@ async def complete_on_air_news(
 
 @router.post("/announcement")
 async def trigger_announcement(payload: AnnouncementRequest, session: SessionDep, user: StudioDep) -> dict[str, object]:
-    """Deliver a short on-air RJ intro, weather update, or time announcement while ducking music to 20-30%."""
+    """Deliver a short on-air RJ intro, weather update, or time announcement while ducking music to 15% (range 15-30%)."""
     try:
         return await RadioService(session).start_announcement(
             payload.text,
@@ -283,6 +283,20 @@ async def trigger_announcement(payload: AnnouncementRequest, session: SessionDep
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.get("/weather")
+async def get_live_weather(
+    _: UserDep,
+    city: str | None = Query(default=None, max_length=100),
+) -> dict[str, object]:
+    """Return live weather metrics and Hindi/English radio summaries from Open-Meteo."""
+    from tools.weather_tool import WeatherTool
+
+    data = await WeatherTool.fetch(city)
+    if not data:
+        raise HTTPException(status_code=503, detail="Live weather data is currently unavailable")
+    return data
 
 
 @router.get("/announcement/on-air")

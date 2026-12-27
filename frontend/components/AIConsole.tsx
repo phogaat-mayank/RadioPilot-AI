@@ -144,7 +144,7 @@ export default function AIConsole({ token, sessionId = "dashboard", isListener =
   const heardAnnouncementsRef = useRef(new Set<string>());
   const pendingAnnouncementsRef = useRef(new Set<string>());
   const speechDuckActiveRef = useRef(false);
-  const speechDuckPercentRef = useRef(25);
+  const speechDuckPercentRef = useRef(15);
   const { setSpeechDucking } = usePersistentAudio();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
@@ -444,7 +444,7 @@ export default function AIConsole({ token, sessionId = "dashboard", isListener =
     }
   };
 
-  const acquireSpeechDuck = (duckPercent = 25) => {
+  const acquireSpeechDuck = (duckPercent = 15) => {
     speechDuckPercentRef.current = duckPercent;
     if (!speechDuckActiveRef.current) {
       speechDuckActiveRef.current = true;
@@ -1193,7 +1193,7 @@ export default function AIConsole({ token, sessionId = "dashboard", isListener =
         if (ttsConfigReadyRef.current) {
           await ttsConfigReadyRef.current;
         }
-        speechDuckPercentRef.current = announcement.duck_volume ?? 25;
+        speechDuckPercentRef.current = announcement.duck_volume ?? 15;
         acquireSpeechDuck(speechDuckPercentRef.current);
         const elapsedSec = Math.max(0, Number(announcement.elapsed_seconds ?? 0));
         void speak(msgId, announcement.text, undefined, finishAnnouncement, finishAnnouncement, elapsedSec);
